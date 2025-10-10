@@ -1,0 +1,55 @@
+{
+  "timestamp": "20251011_010919",
+  "train_config": {
+    "seed": 42,
+    "test_size": 0.2,
+    "val_size": 0.15,
+    "max_epochs": 150,
+    "patience": 15,
+    "batch_size": 102400,
+    "device": "cuda",
+    "lr": 1e-05,
+    "weight_decay": 1e-06,
+    "dropout": 0.25,
+    "hidden_dims": [
+      128,
+      256,
+      128,
+      64,
+      32
+    ],
+    "num_workers": 0,
+    "results_root": "results_mlp",
+    "model_root": "models",
+    "model_name": "MLP_Torch",
+    "target_col": "label",
+    "drop_cols": [
+      "url"
+    ],
+    "threshold_strategy": "max_f1",
+    "class_weight_mode": "balanced"
+  },
+  "best_val_auc": 0.9652218824652777,
+  "best_threshold": 0.19999999999999996,
+  "test_metrics": {
+    "threshold": 0.19999999999999996,
+    "accuracy": 0.9254075,
+    "precision": 0.919863206360016,
+    "recall": 0.93201,
+    "f1": 0.9258967665985331,
+    "roc_auc": 0.9653451577125001,
+    "average_precision": 0.9714198051254843,
+    "mcc": 0.8508891888697137,
+    "brier": 0.06510134274838968,
+    "confusion_matrix": [
+      [
+        183761,
+        16239
+      ],
+      [
+        13598,
+        186402
+      ]
+    ]
+  }
+}

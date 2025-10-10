@@ -1,0 +1,29 @@
+{
+  "seed": 42,
+  "test_size": 0.2,
+  "val_size": 0.15,
+  "max_epochs": 150,
+  "patience": 15,
+  "batch_size": 102400,
+  "device": "cuda",
+  "lr": 1e-05,
+  "weight_decay": 1e-06,
+  "dropout": 0.25,
+  "hidden_dims": [
+    128,
+    256,
+    128,
+    64,
+    32
+  ],
+  "num_workers": 0,
+  "results_root": "results_mlp",
+  "model_root": "models",
+  "model_name": "MLP_Torch",
+  "target_col": "label",
+  "drop_cols": [
+    "url"
+  ],
+  "threshold_strategy": "max_f1",
+  "class_weight_mode": "balanced"
+}

@@ -1,0 +1,14 @@
+{
+  "train_accuracy": 0.93288,
+  "train_mcc": 0.8657888250140342,
+  "train_roc_auc_macro_ovr": 0.9736587513489796,
+  "val_accuracy": 0.93334,
+  "val_mcc": 0.8667149468245445,
+  "val_roc_auc_macro_ovr": 0.973767934975,
+  "test_accuracy": 0.93319,
+  "test_mcc": 0.866410204669243,
+  "test_roc_auc_macro_ovr": 0.9736574764125001,
+  "ROC_AUC_macro": 0.9736574764125001,
+  "PR_AUC_macro": 0.9739314397959187,
+  "tau_star": 0.6036205887794495
+}

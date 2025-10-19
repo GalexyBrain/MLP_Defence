@@ -1,0 +1,9 @@
+{
+  "n_rows_train": 1400000,
+  "n_rows_cal": 200000,
+  "n_rows_test": 400000,
+  "n_features_total": 94,
+  "n_features_numeric": 30,
+  "n_features_categorical": 1,
+  "missing_values_train": 0
+}

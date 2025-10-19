@@ -1,0 +1,10 @@
+{
+  "model": "DL-MLP",
+  "samples_evaluated": 400001,
+  "accuracy": 0.934205,
+  "precision": 0.933624,
+  "recall": 0.934875,
+  "f1_score": 0.934249,
+  "auc_roc": 0.975971,
+  "timestamp": "2025-10-12T17:22:14.965649+00:00"
+}

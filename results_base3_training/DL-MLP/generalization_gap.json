@@ -1,0 +1,6 @@
+{
+  "acc_gap_train_val": 0.000446148675943836,
+  "acc_gap_train_test": 0.0003360018150775357,
+  "auc_ovr_gap_train_val": 0.0002777876729239681,
+  "auc_ovr_gap_train_test": 0.00013117949112306793
+}

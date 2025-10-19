@@ -2,3 +2,4 @@ venv/
 *.csv
 models/
 *.env
+model/

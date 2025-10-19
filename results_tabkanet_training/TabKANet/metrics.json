@@ -1,0 +1,10 @@
+{
+  "model": "TabKANet",
+  "samples_evaluated": 400001,
+  "accuracy": 0.934028,
+  "precision": 0.931162,
+  "recall": 0.93735,
+  "f1_score": 0.934246,
+  "auc_roc": 0.975626,
+  "timestamp": "2025-10-18T07:23:06.281659+00:00"
+}

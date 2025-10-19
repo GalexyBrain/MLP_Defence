@@ -1,8 +1,8 @@
 # train_MPL.py
 # -----------------------------------------------
-# MLP for URL-feature dataset (binary label 0/1)
-# Trains ONE model (no hyperparameter search).
-# Artifacts are saved to:
+# Single-model MLP for URL-feature dataset (binary label 0/1)
+# Extras for generalization: input noise/dropout, SWA, grad clipping.
+# Saves to:
 #   models/MLP_Torch/
 #   results_mlp/MLP_Torch/run_YYYYmmdd_HHMMSS/
 # -----------------------------------------------
@@ -34,6 +34,8 @@ import torch
 import torch.nn as nn
 from torch.utils.data import TensorDataset, DataLoader
 from torch.optim import AdamW
+from torch.nn.utils import clip_grad_norm_
+from torch.optim.swa_utils import AveragedModel, SWALR, update_bn
 # Legacy AMP (fallback)
 from torch.cuda.amp import autocast as legacy_autocast, GradScaler as LegacyGradScaler
 
@@ -56,10 +58,6 @@ def banner(msg: str):
 # AMP helpers (future-proof)
 # -----------------------
 def make_autocast(device: str):
-    """
-    Use new torch.amp.autocast('cuda') if available, else fallback to legacy CUDA autocast.
-    On CPU, return a no-op context.
-    """
     if device.startswith("cuda") and torch.cuda.is_available():
         try:
             return torch.amp.autocast(device_type="cuda")
@@ -68,20 +66,16 @@ def make_autocast(device: str):
     return nullcontext()
 
 def make_grad_scaler(device: str):
-    """
-    Use new torch.amp.GradScaler('cuda') if available, else fallback.
-    On CPU, return a dummy scaler with the same API.
-    """
     if device.startswith("cuda") and torch.cuda.is_available():
         try:
             return torch.amp.GradScaler("cuda")
         except Exception:
             return LegacyGradScaler(enabled=True)
-
     class _DummyScaler:
         def scale(self, loss): return loss
         def step(self, opt): opt.step()
         def update(self): pass
+        def unscale_(self, opt): pass
     return _DummyScaler()
 
 # -----------------------
@@ -102,30 +96,49 @@ def set_seed(seed: int = 42):
 class TrainConfig:
     seed: int = 42
     test_size: float = 0.2
-    val_size: float = 0.15   # portion of train used for validation (inner split)
+    val_size: float = 0.15
     max_epochs: int = 150
     patience: int = 15
-    batch_size: int = 128
+    batch_size: int = 4096
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
-    lr: float = 1e-3
-    weight_decay: float = 1e-4
-    dropout: float = 0.25
-    hidden_dims: Tuple[int, ...] = (256, 128, 64, 32)  # 4 layers by default
+
+    # Optimization
+    lr: float = 3e-4
+    weight_decay: float = 3e-4
+    grad_clip: float = 1.0
+
+    # Model
+    dropout: float = 0.4
+    input_dropout: float = 0.1
+    input_noise_std: float = 0.02
+    hidden_dims: Tuple[int, ...] = (256, 256, 128, 64, 32)
+
+    # SWA
+    use_swa: bool = True
+    swa_start_frac: float = 0.7         # start SWA at 70% of epochs
+    swa_lr: float = 1e-4                # learning rate during SWA phase
+    swa_anneal_epochs: int = 5
+
+    # I/O
     num_workers: int = 0
     results_root: str = "results_mlp"
     model_root: str = "models"
     model_name: str = "MLP_Torch"
     target_col: str = "label"
-    drop_cols: Tuple[str, ...] = ("url",)  # string columns to drop
-    threshold_strategy: str = "max_f1"     # or "youden"
-    class_weight_mode: str = "balanced"    # or "none"
+    drop_cols: Tuple[str, ...] = ("url",)
+    threshold_strategy: str = "max_f1"  # or "youden"
+    class_weight_mode: str = "balanced" # or "none"
 
 # -----------------------
 # Model
 # -----------------------
 class MLP(nn.Module):
-    def __init__(self, in_features: int, hidden_dims: List[int], dropout: float):
+    def __init__(self, in_features: int, hidden_dims: List[int], dropout: float,
+                 input_dropout: float = 0.0, input_noise_std: float = 0.0):
         super().__init__()
+        self.input_do = nn.Dropout(input_dropout) if input_dropout > 0 else nn.Identity()
+        self.input_noise_std = float(input_noise_std)
+
         layers = []
         prev = in_features
         for h in hidden_dims:
@@ -135,6 +148,9 @@ class MLP(nn.Module):
         self.net = nn.Sequential(*layers)
 
     def forward(self, x):
+        if self.training and self.input_noise_std > 0:
+            x = x + torch.randn_like(x) * self.input_noise_std
+        x = self.input_do(x)
         return self.net(x).squeeze(1)  # logits
 
 # -----------------------
@@ -144,12 +160,10 @@ def load_and_prepare(csv_path: str, target: str, drop_cols: Tuple[str, ...]) -> 
     vprint(f"[Data] Loading CSV: {csv_path}")
     df = pd.read_csv(csv_path)
     vprint(f"[Data] Columns: {list(df.columns)}")
-    # Drop explicit columns if present
     for c in drop_cols:
         if c in df.columns:
             vprint(f"[Data] Dropping column: {c}")
             df = df.drop(columns=[c])
-    # Keep only numeric columns
     num_cols = df.select_dtypes(include=[np.number]).columns.tolist()
     if target not in num_cols:
         raise ValueError(f"Target '{target}' must be numeric and present in CSV. Found numeric: {num_cols}")
@@ -188,7 +202,6 @@ def find_best_threshold(y_true: np.ndarray, y_prob: np.ndarray, strategy: str = 
         if strategy == "max_f1":
             score = f1
         else:
-            # Youden's J = TPR - FPR
             tp = np.sum((y_true == 1) & (y_pred == 1))
             fn = np.sum((y_true == 1) & (y_pred == 0))
             tn = np.sum((y_true == 0) & (y_pred == 0))
@@ -226,7 +239,6 @@ def compute_metrics(y_true: np.ndarray, y_prob: np.ndarray, threshold: float) ->
     }
 
 def _make_plateau_scheduler(optimizer, mode="min", factor=0.5, patience=2):
-    # Works on both old and new torch versions
     try:
         return torch.optim.lr_scheduler.ReduceLROnPlateau(
             optimizer, mode=mode, factor=factor, patience=patience, verbose=False
@@ -271,7 +283,7 @@ def save_confusion(cm: np.ndarray, out_dir: str, labels=("Benign(0)", "Malicious
     plt.savefig(os.path.join(out_dir, "confusion_matrix.png"), bbox_inches='tight'); plt.close()
 
 def save_calibration_curve(y_true: np.ndarray, y_prob: np.ndarray, out_dir: str, n_bins: int = 10):
-    bins = np.linspace(0, 1, n_bins + 1)
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
     bin_ids = np.digitize(y_prob, bins) - 1
     bin_acc, bin_conf = [], []
     for b in range(n_bins):
@@ -281,7 +293,8 @@ def save_calibration_curve(y_true: np.ndarray, y_prob: np.ndarray, out_dir: str,
             bin_acc.append(y_true[idx].mean())
     plt.figure()
     plt.plot([0,1],[0,1],'--', label="Perfect")
-    plt.plot(bin_conf, bin_acc, marker='o', label="Empirical")
+    if len(bin_conf) > 0:
+        plt.plot(bin_conf, bin_acc, marker='o', label="Empirical")
     plt.xlabel("Mean predicted probability"); plt.ylabel("Fraction of positives")
     plt.title("Calibration Curve"); plt.grid(True, alpha=0.3); plt.legend()
     plt.savefig(os.path.join(out_dir, "calibration_curve.png"), bbox_inches='tight'); plt.close()
@@ -289,7 +302,7 @@ def save_calibration_curve(y_true: np.ndarray, y_prob: np.ndarray, out_dir: str,
 # -----------------------
 # Training / evaluation
 # -----------------------
-def train_one_epoch(model, loader, optimizer, criterion, device, scaler):
+def train_one_epoch(model, loader, optimizer, criterion, device, scaler, grad_clip: float):
     model.train()
     running_loss = 0.0
     auto = make_autocast(device)
@@ -301,6 +314,13 @@ def train_one_epoch(model, loader, optimizer, criterion, device, scaler):
             logits = model(xb)
             loss = criterion(logits, yb)
         scaler.scale(loss).backward()
+        # clip after unscale (if available)
+        try:
+            scaler.unscale_(optimizer)
+        except AttributeError:
+            pass
+        if grad_clip and grad_clip > 0:
+            clip_grad_norm_(model.parameters(), grad_clip)
         scaler.step(optimizer)
         scaler.update()
         running_loss += loss.item() * xb.size(0)
@@ -332,13 +352,13 @@ def run_training(config: TrainConfig,
 
     device = config.device
     in_dim = X_train.shape[1]
-    banner("[Train] Starting training (single model)")
+    banner("[Train] Starting training (single model w/ regularization)")
 
     # Class weight (positive class = 1)
     if config.class_weight_mode == "balanced":
         classes = np.array([0, 1])
         cw = compute_class_weight(class_weight="balanced", classes=classes, y=y_train.values)
-        pos_weight = float(cw[1] / cw[0])  # BCE pos_weight ~ (neg/pos)
+        pos_weight = float(cw[1] / cw[0])
         vprint(f"[Train] Class weights -> pos_weight={pos_weight:.4f}")
     else:
         pos_weight = 1.0
@@ -351,13 +371,27 @@ def run_training(config: TrainConfig,
     )
 
     # Model/opt/sched
-    model = MLP(in_dim, list(config.hidden_dims), config.dropout).to(device)
+    model = MLP(in_dim, list(config.hidden_dims), config.dropout,
+                input_dropout=config.input_dropout,
+                input_noise_std=config.input_noise_std).to(device)
     optimizer = AdamW(model.parameters(), lr=config.lr, weight_decay=config.weight_decay)
     criterion = bce_loss_with_class_weight(pos_weight, device)
-    scheduler = _make_plateau_scheduler(optimizer, mode="min", factor=0.5, patience=3)
+    plateau_sched = _make_plateau_scheduler(optimizer, mode="min", factor=0.5, patience=3)
     scaler = make_grad_scaler(device)
 
-    vprint(f"[Train] Device={device} | Hidden={config.hidden_dims} | Dropout={config.dropout} | LR={config.lr} | WD={config.weight_decay}")
+    # SWA setup
+    use_swa = bool(config.use_swa)
+    swa_start_epoch = int(max(1, config.swa_start_frac * config.max_epochs))
+    if use_swa:
+        swa_model = AveragedModel(model)
+        swa_model.to(device)
+        swa_sched = SWALR(optimizer, swa_lr=config.swa_lr,
+                          anneal_epochs=config.swa_anneal_epochs, anneal_strategy="cos")
+        vprint(f"[Train] SWA enabled: start at epoch {swa_start_epoch}/{config.max_epochs}, swa_lr={config.swa_lr}")
+
+    vprint(f"[Train] Device={device} | Hidden={config.hidden_dims} | Dropout={config.dropout} "
+           f"| InputDropout={config.input_dropout} | NoiseStd={config.input_noise_std} "
+           f"| LR={config.lr} | WD={config.weight_decay} | Batch={config.batch_size}")
 
     best_val_auc = -1.0
     best_state = None
@@ -365,7 +399,9 @@ def run_training(config: TrainConfig,
     history = []
 
     for epoch in range(1, config.max_epochs + 1):
-        train_loss = train_one_epoch(model, tr_loader, optimizer, criterion, device, scaler)
+        train_loss = train_one_epoch(model, tr_loader, optimizer, criterion, device, scaler, config.grad_clip)
+
+        # Validation (base model)
         y_val_true, y_val_prob, _ = evaluate_logits(model, val_loader, device)
         try:
             val_auc = roc_auc_score(y_val_true, y_val_prob) if len(np.unique(y_val_true)) > 1 else float("nan")
@@ -373,14 +409,19 @@ def run_training(config: TrainConfig,
         except ValueError:
             val_auc, val_ap = float("nan"), float("nan")
 
-        val_loss_proxy = 1.0 - (0.0 if (val_auc is None or math.isnan(val_auc)) else val_auc)
-        scheduler.step(val_loss_proxy)
+        # Scheduler step: Plateau until SWA start, then SWA LR
+        if use_swa and epoch >= swa_start_epoch:
+            swa_sched.step()
+            swa_model.update_parameters(model)
+        else:
+            val_loss_proxy = 1.0 - (0.0 if (val_auc is None or math.isnan(val_auc)) else val_auc)
+            plateau_sched.step(val_loss_proxy)
 
         lr_now = optimizer.param_groups[0]["lr"]
         history.append({"epoch": epoch, "train_loss": train_loss, "val_auc": float(val_auc), "val_ap": float(val_ap), "lr": lr_now})
         vprint(f"[Epoch {epoch:03d}/{config.max_epochs}] loss={train_loss:.4f}  val_auc={val_auc:.4f}  val_ap={val_ap:.4f}  lr={lr_now:.2e}")
 
-        if val_auc > best_val_auc:
+        if (not math.isnan(val_auc)) and (val_auc > best_val_auc):
             best_val_auc = val_auc
             best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
             epochs_no_improve = 0
@@ -391,32 +432,46 @@ def run_training(config: TrainConfig,
             vprint(f"[EarlyStop] No improvement for {config.patience} epochs. Stopping.")
             break
 
-    # Restore best
+    # Restore best base model
     if best_state is not None:
         model.load_state_dict(best_state)
         vprint(f"[Train] Restored best model (val_auc={best_val_auc:.4f}).")
     else:
         vprint("[Train] Warning: best_state is None (dataset may be tiny).")
 
+    # If SWA enabled, finalize SWA (update BN), compare val AUC, and use SWA if better
+    if use_swa:
+        vprint("[SWA] Updating batch-norm statistics for SWA model...")
+        update_bn(tr_loader, swa_model, device=device)
+        y_val_true_swa, y_val_prob_swa, _ = evaluate_logits(swa_model, val_loader, device)
+        try:
+            val_auc_swa = roc_auc_score(y_val_true_swa, y_val_prob_swa)
+        except ValueError:
+            val_auc_swa = float("nan")
+        vprint(f"[SWA] Base val_auc={best_val_auc:.4f} | SWA val_auc={val_auc_swa:.4f}")
+        if not math.isnan(val_auc_swa) and (val_auc_swa >= best_val_auc):
+            vprint("[SWA] Using SWA weights for calibration & test.")
+            model = swa_model  # switch to SWA for the remainder
+
     # ----- Calibrate (Platt scaling on validation logits) -----
     vprint("[Calib] Fitting Platt scaler on validation logits...")
-    y_val_true_cal, _, y_val_logit = evaluate_logits(model, val_loader, device)
+    y_val_true_raw, _, y_val_logit_raw = evaluate_logits(model, val_loader, device)
     platt = LogisticRegression(solver="lbfgs", max_iter=1000)
-    if y_val_logit.size == 0:
+    if y_val_logit_raw.size == 0:
         vprint("[Calib] Warning: validation split is empty—skipping calibration.")
         def apply_platt(logits: np.ndarray) -> np.ndarray:
             return 1 / (1 + np.exp(-logits))
     else:
-        platt.fit(y_val_logit.reshape(-1, 1), y_val_true_cal)
+        platt.fit(y_val_logit_raw.reshape(-1, 1), y_val_true_raw)
         def apply_platt(logits: np.ndarray) -> np.ndarray:
             return platt.predict_proba(logits.reshape(-1, 1))[:, 1]
 
-    # Optimal threshold on validation
+    # Threshold (post-calibration)
     vprint("[Thresh] Selecting decision threshold on validation set...")
     y_val_true2, _, y_val_logit2 = evaluate_logits(model, val_loader, device)
-    y_val_prob_cal = apply_platt(y_val_logit2) if y_val_logit2.size > 0 else np.array([])
-    if y_val_prob_cal.size > 0:
-        best_thr, _ = find_best_threshold(y_val_true2, y_val_prob_cal, strategy=config.threshold_strategy)
+    y_val_prob_post = apply_platt(y_val_logit2) if y_val_logit2.size > 0 else np.array([])
+    if y_val_prob_post.size > 0:
+        best_thr, _ = find_best_threshold(y_val_true2, y_val_prob_post, strategy=config.threshold_strategy)
     else:
         vprint("[Thresh] Warning: empty validation probs; using default 0.5 threshold.")
         best_thr = 0.5
@@ -425,8 +480,8 @@ def run_training(config: TrainConfig,
     # ----- Evaluate on TEST with calibrated probs -----
     vprint("[Eval] Evaluating on test set...")
     y_test_true, _, y_test_logit = evaluate_logits(model, te_loader, device)
-    y_test_prob_cal = apply_platt(y_test_logit) if y_test_logit.size > 0 else np.array([])
-    test_metrics = compute_metrics(y_test_true, y_test_prob_cal, threshold=best_thr) if y_test_prob_cal.size > 0 else {
+    y_test_prob_post = apply_platt(y_test_logit) if y_test_logit.size > 0 else np.array([])
+    test_metrics = compute_metrics(y_test_true, y_test_prob_post, threshold=best_thr) if y_test_prob_post.size > 0 else {
         "threshold": best_thr, "accuracy": float("nan"), "precision": float("nan"),
         "recall": float("nan"), "f1": float("nan"), "roc_auc": float("nan"),
         "average_precision": float("nan"), "mcc": float("nan"), "brier": float("nan"),
@@ -438,20 +493,17 @@ def run_training(config: TrainConfig,
     pd.DataFrame(history).to_csv(os.path.join(final_out_dir, "training_log.csv"), index=False)
 
     # Curves & confusion
-    if y_test_prob_cal.size > 0:
-        save_curves(y_test_true, y_test_prob_cal, final_out_dir)
-        save_calibration_curve(y_test_true, y_test_prob_cal, final_out_dir)
+    if y_test_prob_post.size > 0:
+        save_curves(y_test_true, y_test_prob_post, final_out_dir)
+        save_calibration_curve(y_test_true, y_test_prob_post, final_out_dir)
         cm = np.array(test_metrics["confusion_matrix"])
         save_confusion(cm=cm, out_dir=final_out_dir)
-        # Classification report
-        y_pred_test = (y_test_prob_cal >= best_thr).astype(int)
+        y_pred_test = (y_test_prob_post >= best_thr).astype(int)
         with open(os.path.join(final_out_dir, "classification_report.txt"), "w") as f:
             f.write(classification_report(y_test_true, y_pred_test, digits=4))
-
-        # Save predictions for test
         pd.DataFrame({
             "y_true": y_test_true.astype(int),
-            "y_prob_calibrated": y_test_prob_cal,
+            "y_prob": y_test_prob_post,
             "y_pred": y_pred_test.astype(int)
         }).to_csv(os.path.join(final_out_dir, "predictions_test.csv"), index=False)
     else:
@@ -471,6 +523,8 @@ def run_training(config: TrainConfig,
         "in_dim": in_dim,
         "hidden_dims": list(config.hidden_dims),
         "dropout": config.dropout,
+        "input_dropout": config.input_dropout,
+        "input_noise_std": config.input_noise_std,
         "state_dict": model.state_dict()
     }, os.path.join(model_dir, "model.pt"))
     dump(platt, os.path.join(model_dir, "platt.joblib"))
@@ -478,8 +532,8 @@ def run_training(config: TrainConfig,
     vprint(f"[Save] Platt  -> {os.path.join(model_dir, 'platt.joblib')}")
 
     return {
-        "best_val_auc": best_val_auc,
-        "best_threshold": best_thr,
+        "best_val_auc": float(best_val_auc),
+        "best_threshold": float(best_thr),
         "test_metrics": test_metrics
     }
 
@@ -487,7 +541,7 @@ def run_training(config: TrainConfig,
 # Main
 # -----------------------
 def main():
-    parser = argparse.ArgumentParser(description="Train ONE MLP on URL-features dataset (binary).")
+    parser = argparse.ArgumentParser(description="Train ONE MLP on URL-features (regularized).")
     parser.add_argument("--csv", required=True, help="Path to CSV with features and label.")
     parser.add_argument("--target", default="label", help="Target column name.")
     parser.add_argument("--drop-cols", nargs="*", default=["url"], help="Columns to drop (e.g., url).")
@@ -496,14 +550,22 @@ def main():
     parser.add_argument("--val-size", type=float, default=0.15)
     parser.add_argument("--max-epochs", type=int, default=150)
     parser.add_argument("--patience", type=int, default=15)
-    parser.add_argument("--batch-size", type=int, default=8192)
+    parser.add_argument("--batch-size", type=int, default=4096)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     # Manual tuning knobs
-    parser.add_argument("--hidden-dims", nargs="+", type=int, default=[256,128,64,32],
-                        help="Hidden layer sizes, e.g. --hidden-dims 256 128 64 32")
-    parser.add_argument("--dropout", type=float, default=0.35)
-    parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--hidden-dims", nargs="+", type=int, default=[256,256,128,64,32],
+                        help="Hidden layer sizes, e.g. --hidden-dims 256 256 128 64 32")
+    parser.add_argument("--dropout", type=float, default=0.4)
+    parser.add_argument("--input-dropout", type=float, default=0.1)
+    parser.add_argument("--input-noise-std", type=float, default=0.02)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--weight-decay", type=float, default=3e-4)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
+    # SWA controls
+    parser.add_argument("--use-swa", type=int, default=1, help="1=enable SWA, 0=disable")
+    parser.add_argument("--swa-start-frac", type=float, default=0.7)
+    parser.add_argument("--swa-lr", type=float, default=1e-4)
+    parser.add_argument("--swa-anneal-epochs", type=int, default=5)
     args = parser.parse_args()
 
     cfg = TrainConfig(
@@ -516,8 +578,15 @@ def main():
         device=args.device,
         hidden_dims=tuple(args.hidden_dims),
         dropout=args.dropout,
+        input_dropout=args.input_dropout,
+        input_noise_std=args.input_noise_std,
         lr=args.lr,
         weight_decay=args.weight_decay,
+        grad_clip=args.grad_clip,
+        use_swa=bool(args.use_swa),
+        swa_start_frac=args.swa_start_frac,
+        swa_lr=args.swa_lr,
+        swa_anneal_epochs=args.swa_anneal_epochs,
         target_col=args.target,
         drop_cols=tuple(args.drop_cols),
     )
@@ -547,30 +616,28 @@ def main():
     X, y = load_and_prepare(args.csv, cfg.target_col, cfg.drop_cols)
     features = X.columns.tolist()
 
-    # Basic sanity/imbalance info
+    # Stats
     banner("[Data] Split & Stats")
     vprint(f"Total samples={len(y)}, positives={int((y==1).sum())}, negatives={int((y==0).sum())}")
     if len(y) < 50:
-        vprint("[Warn] Dataset appears very small; AUC/PR can be unstable. Consider adding more data.")
+        vprint("[Warn] Dataset appears very small; AUC/PR can be unstable.")
 
-    # Outer split
+    # Splits
     X_train_full, X_test, y_train_full, y_test = train_test_split(
         X, y, test_size=cfg.test_size, random_state=cfg.seed, stratify=y
     )
     vprint(f"Train+Val size={len(y_train_full)} | Test size={len(y_test)}")
 
-    # Inner val split
     X_train, X_val, y_train, y_val = train_test_split(
         X_train_full, y_train_full, test_size=cfg.val_size, random_state=cfg.seed, stratify=y_train_full
     )
     vprint(f"Train size={len(y_train)} | Val size={len(y_val)}")
 
-    # Impute if needed (median)
+    # Impute + scale
     X_train = X_train.fillna(X_train.median(numeric_only=True))
     X_val   = X_val.fillna(X_train.median(numeric_only=True))
     X_test  = X_test.fillna(X_train.median(numeric_only=True))
 
-    # Scale
     scaler, Xtr_s, Xval_s, Xte_s = scale_fit_transform(X_train, X_val, X_test)
 
     # Save scaler & features

@@ -39,5 +39,11 @@
   "crc": {
     "alpha": 0.02,
     "delta": 0.05
+  },
+  "tau_star": 0.5001850796105275,
+  "temperature": 1.000970721244812,
+  "artifact": {
+    "torchscript_fused": "hybrid_fused.pt (mu,sigma,gate,clf,tau*)",
+    "onnx_fused": "hybrid_fused.onnx (mu,sigma,gate,clf,tau*)"
   }
 }

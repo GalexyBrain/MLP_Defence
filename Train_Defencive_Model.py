@@ -152,6 +152,7 @@ def main():
         mlp_activation="relu",
         mlp_use_batchnorm=True,
         mlp_use_residual=True,
+        use_distill=False,
     )
     model = ADVGateMLP(d_in=X_train.shape[1], n_classes=len(np.unique(y)), config=cfg)
     train_info = model.fit(X_train, y_train, X_cal, y_cal, numeric_mask=numeric_mask, X_val=X_val, y_val=y_val)

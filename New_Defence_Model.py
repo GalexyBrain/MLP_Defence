@@ -4,9 +4,11 @@
 adv_gate_mlp.py
 ---------------
 ADV-Gate MLP++ with OOM-safe preprocessing, hashed fallback for high-cardinality
-categoricals, tqdm logging, recursive gradient accumulation on CUDA OOM,
-batched OOM-resilient evaluation (validation/predict/CRC),
-and post-hoc temperature scaling for probability calibration.
+categoricals, tqdm logging (with running ACC/AUC), recursive gradient accumulation
+on CUDA OOM, batched OOM-resilient evaluation (validation/predict/CRC), post-hoc
+temperature scaling, NAT-only adversarial self-training + LightGBM teacher
+distillation (epoch-level, silent), risk–coverage & JSR, gate ROC/PR, and
+single-artifact export (TorchScript/ONNX) with scaler + tau* embedded.
 
 Author: you
 """
@@ -22,7 +24,6 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 # --- Help CUDA allocator avoid fragmentation on small GPUs ---
-# (set before importing torch)
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import logging
@@ -83,7 +84,6 @@ class TabularPreprocessor:
     """
     Numeric: StandardScaler
     Categorical: OneHotEncoder OR Hash buckets (auto fallback)
-    Produces a single dense float32 array for the MLP.
 
     OOM safety:
       - Estimates one-hot width during fit; if > max_onehot_dim → use hashing
@@ -416,7 +416,7 @@ def fgsm(
     numeric_mask: Optional[torch.Tensor] = None,
     kappa: float = 0.0,
 ) -> torch.Tensor:
-    """Single-step FGSM on (loss = CE - kappa * gate_score)"""
+    """Single-step FGSM on (loss = CE - kappa * gate_score)."""
     x = x.clone().detach().requires_grad_(True)
     s, logits = model(x)
     loss = F.cross_entropy(logits, y) - kappa * s.mean()
@@ -464,7 +464,8 @@ def wilson_ucb(p_hat: float, n: int, delta: float) -> float:
     """Wilson one-sided UCB for Bernoulli proportion with confidence 1-delta."""
     if n == 0:
         return 1.0
-    z = abs(torch.distributions.Normal(0, 1).icdf(torch.tensor(delta)).item())
+    # correct quantile: z = Phi^{-1}(1 - delta)
+    z = abs(torch.distributions.Normal(0, 1).icdf(torch.tensor(1 - delta)).item())
     denom = 1 + (z**2) / n
     center = (p_hat + (z**2) / (2 * n)) / denom
     rad = (z * math.sqrt((p_hat * (1 - p_hat) + (z**2) / (4 * n)) / n)) / denom
@@ -520,11 +521,6 @@ def expected_calibration_error(y_true: NDArray[np.int64], probas: NDArray[np.flo
     return float(ece)
 
 def brier_score_multiclass(y_true: NDArray[np.int64], probas: NDArray[np.float32]) -> float:
-    """
-    Multiclass Brier score:
-      mean over samples of (1/K) * sum_k (p_k - y_k)^2
-    Reduces to the standard binary Brier when K=2.
-    """
     K = probas.shape[1]
     y_onehot = np.eye(K, dtype=np.float32)[y_true]
     return float(np.mean(np.sum((probas - y_onehot) ** 2, axis=1) / K))
@@ -552,13 +548,11 @@ def plot_calibration_curve(
     plt.tight_layout()
     plt.savefig(out_png, dpi=160)
     plt.close()
-    # also save histogram of confidences for context
     if len(counts) > 0:
         plt.figure()
         plt.hist(conf, bins=bins, edgecolor="black")
         plt.xlabel("Confidence"); plt.ylabel("Count"); plt.title("Confidence histogram")
         plt.tight_layout(); plt.savefig(Path(out_png).with_name("calibration_hist.png"), dpi=160); plt.close()
-    # Multiclass-safe Brier
     brier = brier_score_multiclass(y_true, probas)
     return {"ECE": expected_calibration_error(y_true, probas, n_bins=n_bins), "Brier": float(brier)}
 
@@ -601,9 +595,8 @@ def save_confusion(
     out_png_norm: Path,
     out_json: Path
 ) -> None:
-    labels = sorted(list(set([int(v) for v in np.unique(np.concatenate([y_true, y_pred]))])))
+    labels = sorted(list(set(int(v) for v in np.unique(np.concatenate([y_true, y_pred])))))
     cm = confusion_matrix(y_true, y_pred, labels=labels)
-    # raw JSON
     with open(out_json, "w") as f:
         json.dump(
             {
@@ -615,19 +608,17 @@ def save_confusion(
             f,
             indent=2,
         )
-    # raw image
     plt.figure(figsize=(6, 5))
     plt.imshow(cm, interpolation="nearest", cmap="Blues")
     plt.title("Confusion matrix (counts)"); plt.colorbar()
     ticks = np.arange(len(labels))
     plt.xticks(ticks, labels); plt.yticks(ticks, labels)
     plt.xlabel("Predicted"); plt.ylabel("True")
-    # annotate counts
     for i in range(cm.shape[0]):
         for j in range(cm.shape[1]):
             plt.text(j, i, str(cm[i, j]), ha="center", va="center", fontsize=7)
     plt.tight_layout(); plt.savefig(out_png_raw, dpi=160); plt.close()
-    # normalized (row-wise)
+
     with np.errstate(divide="ignore", invalid="ignore"):
         cmn = cm.astype(np.float64) / cm.sum(axis=1, keepdims=True)
         cmn[np.isnan(cmn)] = 0.0
@@ -675,6 +666,36 @@ def permutation_importance(
     df.sort_values("delta_macro_auc", ascending=False, inplace=True)
     return df
 
+def plot_gate_detection_curves(y_det: NDArray[np.int64], s_det: NDArray[np.float32], out_dir: Path) -> Dict[str, float]:
+    """Gate vs NAT/ADV detection curves."""
+    auroc = roc_auc_score(y_det, s_det) if len(np.unique(y_det)) == 2 else float("nan")
+    auprc = average_precision_score(y_det, s_det) if len(np.unique(y_det)) == 2 else float("nan")
+    try:
+        p, r, _ = precision_recall_curve(y_det, s_det)
+        plt.figure(); plt.plot(r, p); plt.xlabel("Recall"); plt.ylabel("Precision"); plt.title("Gate PR (ADV positive)")
+        plt.tight_layout(); plt.savefig(out_dir / "gate_pr_curve.png", dpi=160); plt.close()
+    except Exception:
+        pass
+    try:
+        fpr, tpr, _ = roc_curve(y_det, s_det)
+        plt.figure(); plt.plot(fpr, tpr); plt.plot([0,1],[0,1],'--'); plt.xlabel("FPR"); plt.ylabel("TPR"); plt.title("Gate ROC")
+        plt.tight_layout(); plt.savefig(out_dir / "gate_roc_curve.png", dpi=160); plt.close()
+    except Exception:
+        pass
+    with open(out_dir / "gate_detection.json", "w") as f:
+        json.dump({"gate_auroc": float(auroc), "gate_auprc": float(auprc)}, f, indent=2)
+    return {"gate_auroc": float(auroc), "gate_auprc": float(auprc)}
+
+def plot_risk_coverage(df: pd.DataFrame, out_png: Path) -> None:
+    plt.figure()
+    plt.plot(df["coverage"], df["risk"], marker="o")
+    plt.xlabel("Coverage"); plt.ylabel("Empirical risk")
+    plt.title("Risk–Coverage")
+    plt.grid(True, alpha=0.3)
+    plt.tight_layout()
+    plt.savefig(out_png, dpi=160)
+    plt.close()
+
 # ------------------------- #
 #   Main Training Wrapper   #
 # ------------------------- #
@@ -683,7 +704,7 @@ def permutation_importance(
 class TrainConfig:
     seed: int = 1337
     device: str = "cuda" if torch.cuda.is_available() else "cpu"
-    # Classifier (your knobs)
+    # Classifier
     mlp_hidden: Tuple[int, ...] = (256, 128)
     mlp_dropout: float = 0.2
     mlp_activation: str = "relu"
@@ -697,7 +718,7 @@ class TrainConfig:
     weight_decay: float = 1e-4
     batch_size: int = 256
     epochs: int = 20
-    # Eval (new): target eval batch size; will auto-shrink on OOM
+    # Eval (OOM resilient)
     eval_batch_size: int = 16384
     # Loss weights
     lambda_adv: float = 1.0
@@ -714,6 +735,22 @@ class TrainConfig:
     # CRC
     alpha_crc: float = 0.02
     delta_crc: float = 0.05
+    # Distillation (teacher) controls
+    use_distill: bool = True
+    teacher_buffer_size: int = 50_000
+    teacher_min_rows: int = 4_000
+    teacher_refit_every: int = 1   # epochs
+    teacher_num_leaves: int = 63
+    teacher_max_depth: int = -1
+    teacher_n_estimators: int = 200
+    teacher_learning_rate: float = 0.1
+    teacher_min_data_in_leaf: int = 20
+    teacher_subsample: float = 0.8
+    teacher_colsample_bytree: float = 0.8
+    teacher_n_jobs: int = -1
+    # tqdm probe (ACC/AUC live)
+    probe_every: int = 10                # microbatches
+    probe_val_size: int = 8192           # samples from X_val for the running metrics
     # Misc
     early_stop_patience: int = 5
     export_script: bool = True
@@ -763,6 +800,23 @@ class ADVGateMLP:
         self.tau_star: float = 0.5  # set after calibration
         self.temperature: float = 1.0  # post-hoc temperature scaling
 
+        # LightGBM availability
+        try:
+            import lightgbm as lgb  # type: ignore
+            self._has_lgb = True
+            LOGGER.info("LightGBM detected — gate distillation ENABLED.")
+        except Exception as e:
+            self._has_lgb = False
+            LOGGER.warning("LightGBM not available — gate distillation DISABLED: %s", e)
+
+        # teacher state (epoch-level)
+        self._teacher = None
+        self._teacher_feature_names = [f"f{i}" for i in range(self.d_in)]
+        self._teacher_buffer_X: Optional[np.ndarray] = None  # shape [N, D]
+        self._teacher_buffer_y: Optional[np.ndarray] = None  # shape [N]
+        self._teacher_rows_seen: int = 0
+        self._epochs_trained: int = 0
+
         # ---- log architecture summary right away ----
         LOGGER.info("=== Model architecture ===")
         LOGGER.info("Input dim = %d | Num classes = %d", d_in, n_classes)
@@ -777,6 +831,58 @@ class ADVGateMLP:
                     t_all, t_tr, t_clf, t_clf_tr, t_gate, t_gate_tr)
         LOGGER.info("Optim: AdamW(lr=%.2e, wd=%.1e), batch_size=%d, epochs=%d, eval_bs=%d",
                     self.cfg.lr, self.cfg.weight_decay, self.cfg.batch_size, self.cfg.epochs, self.cfg.eval_batch_size)
+
+    # --------- teacher helpers (LightGBM) --------- #
+
+    def _teacher_buffer_append(self, X_nat: torch.Tensor, X_adv: torch.Tensor) -> None:
+        if not (self.cfg.use_distill and self._has_lgb):
+            return
+        with torch.no_grad():
+            Xc = torch.cat([X_nat, X_adv], dim=0).detach().cpu().numpy().astype(np.float32)
+            yc = np.array([0] * X_nat.size(0) + [1] * X_adv.size(0), dtype=np.int32)
+        if self._teacher_buffer_X is None:
+            self._teacher_buffer_X = Xc
+            self._teacher_buffer_y = yc
+        else:
+            self._teacher_buffer_X = np.vstack([self._teacher_buffer_X, Xc])
+            self._teacher_buffer_y = np.concatenate([self._teacher_buffer_y, yc])
+        # cap size with random downsample (reservoir-like)
+        if self._teacher_buffer_y.shape[0] > self.cfg.teacher_buffer_size:
+            idx = np.random.choice(self._teacher_buffer_y.shape[0], self.cfg.teacher_buffer_size, replace=False)
+            self._teacher_buffer_X = self._teacher_buffer_X[idx]
+            self._teacher_buffer_y = self._teacher_buffer_y[idx]
+
+    def _teacher_fit_if_needed(self, force: bool = False) -> None:
+        if not (self.cfg.use_distill and self._has_lgb):
+            return
+        if self._teacher_buffer_X is None or self._teacher_buffer_y is None:
+            return
+        enough = self._teacher_buffer_y.shape[0] >= self.cfg.teacher_min_rows
+        epoch_due = (self._epochs_trained % max(1, self.cfg.teacher_refit_every) == 0)
+        if not (force or (enough and epoch_due)):
+            return
+        try:
+            import lightgbm as lgb  # type: ignore
+        except Exception:
+            return
+        # fit on a DataFrame with stable feature names to avoid sklearn warnings
+        dfX = pd.DataFrame(self._teacher_buffer_X, columns=self._teacher_feature_names)
+        y = self._teacher_buffer_y
+        self._teacher = lgb.LGBMClassifier(
+            n_estimators=self.cfg.teacher_n_estimators,
+            num_leaves=self.cfg.teacher_num_leaves,
+            max_depth=self.cfg.teacher_max_depth,
+            learning_rate=self.cfg.teacher_learning_rate,
+            subsample=self.cfg.teacher_subsample,
+            colsample_bytree=self.cfg.teacher_colsample_bytree,
+            min_data_in_leaf=self.cfg.teacher_min_data_in_leaf,
+            n_jobs=self.cfg.teacher_n_jobs,
+            verbosity=-1,
+            force_col_wise=True,
+        )
+        self._teacher.fit(dfX, y)
+        LOGGER.info("LightGBM teacher fitted on %d rows (%d features).",
+                    dfX.shape[0], dfX.shape[1])
 
     # --------- training internals with OOM handling --------- #
 
@@ -806,22 +912,28 @@ class ADVGateMLP:
             full_size = x.size(0)
         try:
             x_adv = self._attack_batch(x, y, numeric_mask, epoch)
+            # --- NAT/ADV passes
             s_nat, logits_nat = self.hybrid(x)
             s_adv, logits_adv = self.hybrid(x_adv)
+            # --- loss terms
             loss_cls = F.cross_entropy(logits_nat, y) + self.cfg.lambda_adv * F.cross_entropy(logits_adv, y)
             loss_gate = F.binary_cross_entropy(s_nat, torch.zeros_like(s_nat)) + F.binary_cross_entropy(
                 s_adv, torch.ones_like(s_adv)
             )
-            loss_distill = self._distill_loss_optional(x, x_adv)
+            # push ADV above tau*, NAT below tau_target
             tau_target = 0.4
             loss_couple = (
-                self.cfg.lambda1 * F.relu(0.5 - s_adv).mean()
+                self.cfg.lambda1 * F.relu(self.hybrid.tau_star.item() - s_adv).mean()
                 + self.cfg.lambda2 * F.relu(s_nat - tau_target).mean()
             )
+            # teacher distill (uses cached epoch-level teacher if available)
+            loss_distill = self._distill_loss_optional(x, x_adv)
             loss = loss_cls + loss_gate + self.cfg.lambda_distill * loss_distill + loss_couple
-            # Scale to average over full batch (for correct accumulated gradient)
+            # accumulate gradients at correct scale
             scale = x.size(0) / full_size
             (loss * scale).backward()
+            # add to teacher buffer (for next epoch fit)
+            self._teacher_buffer_append(x.detach(), x_adv.detach())
             return float(loss.detach().item())
         except RuntimeError as e:
             if "out of memory" in str(e).lower():
@@ -838,23 +950,21 @@ class ADVGateMLP:
             raise
 
     def _distill_loss_optional(self, X_nat: torch.Tensor, X_adv: torch.Tensor) -> torch.Tensor:
+        if not (self.cfg.use_distill and self._has_lgb and self._teacher is not None):
+            return torch.tensor(0.0, device=self.device)
         try:
-            import lightgbm as lgb  # type: ignore
-        except Exception:
+            with torch.no_grad():
+                Xc = torch.cat([X_nat, X_adv], dim=0).detach().cpu().numpy().astype(np.float32)
+                dfX = pd.DataFrame(Xc, columns=self._teacher_feature_names)
+                target_np = self._teacher.predict_proba(dfX)[:, 1].astype(np.float32)
+            target = torch.from_numpy(target_np).to(self.device)
+            pred = torch.cat([self.gate(X_nat), self.gate(X_adv)], dim=0)
+            return F.binary_cross_entropy(pred, target)
+        except Exception as e:
+            LOGGER.warning("LightGBM teacher predict failed — skipping distill this step: %s", e)
             return torch.tensor(0.0, device=self.device)
 
-        with torch.no_grad():
-            X_comb = torch.cat([X_nat, X_adv], dim=0).cpu().numpy()
-            y_pseudo = np.array([0] * X_nat.size(0) + [1] * X_adv.size(0))
-        gbm = lgb.LGBMClassifier(
-            n_estimators=60, max_depth=-1, num_leaves=31, learning_rate=0.1, subsample=0.8, colsample_bytree=0.8
-        )
-        gbm.fit(X_comb, y_pseudo)
-        target = torch.from_numpy(gbm.predict_proba(X_comb)[:, 1]).float().to(self.device)  # P(ADV)
-        pred = torch.cat([self.gate(X_nat), self.gate(X_adv)], dim=0)
-        return F.binary_cross_entropy(pred, target)
-
-    # ---- CUDA epoch cleanup (called only at epoch boundaries) ---- #
+    # ---- CUDA epoch cleanup ---- #
     def _cuda_epoch_cleanup(self) -> None:
         if torch.cuda.is_available():
             try:
@@ -913,10 +1023,47 @@ class ADVGateMLP:
         logits = out[:, 1:].astype(np.float32)
         return s, logits
 
+    def _craft_adversarial_batched(
+        self,
+        X: NDArray[np.float32],
+        y: NDArray[np.int64],
+        batch_size: Optional[int] = None,
+        numeric_mask: Optional[NDArray[np.bool_]] = None,
+        use_adaptive: bool = True,
+    ) -> NDArray[np.float32]:
+        """Create adversarial set for evaluation (PGD on CE - kappa*s)."""
+        bs = int(batch_size or self.cfg.eval_batch_size // 8 or 1024)
+        n = len(X)
+        out = np.empty_like(X, dtype=np.float32)
+        i = 0
+        num_mask_t = None
+        if numeric_mask is not None:
+            num_mask_t = torch.from_numpy(numeric_mask.astype(np.float32)).to(self.device)
+        while i < n:
+            end = min(i + bs, n)
+            xb = torch.from_numpy(X[i:end]).to(self.device)
+            yb = torch.from_numpy(y[i:end]).long().to(self.device)
+            try:
+                kappa = self.cfg.kappa if use_adaptive else 0.0
+                x_adv = pgd(self.hybrid, xb, yb, eps=self.cfg.eps_big, alpha=self.cfg.alpha,
+                            steps=self.cfg.pgd_steps, numeric_mask=num_mask_t, kappa=kappa)
+                out[i:end] = x_adv.detach().cpu().numpy().astype(np.float32)
+                i = end
+            except RuntimeError as e:
+                if "out of memory" in str(e).lower() and self.device.type == "cuda" and bs > 1:
+                    new_bs = max(1, bs // 2)
+                    LOGGER.warning("CUDA OOM during adv crafting at bs=%d → retrying with bs=%d", bs, new_bs)
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                    bs = new_bs
+                else:
+                    raise
+        return out
+
     # -------- temperature scaling (post-hoc calibration) -------- #
 
     def _fit_temperature(self, logits: NDArray[np.float32], y: NDArray[np.int64]) -> Tuple[float, float, float]:
-        """Fit scalar temperature T>0 by minimizing NLL on (logits/T). Returns (T, nll_before, nll_after)."""
+        """Fit scalar temperature T>0 by minimizing NLL on (logits/T)."""
         device = self.device
         L = torch.from_numpy(logits).to(device)
         Y = torch.from_numpy(y).long().to(device)
@@ -937,7 +1084,6 @@ class ADVGateMLP:
         try:
             opt.step(closure)
         except Exception:
-            # fall back to Adam if LBFGS has trouble
             opt2 = torch.optim.Adam([log_T], lr=0.05)
             for _ in range(200):
                 opt2.zero_grad(set_to_none=True)
@@ -971,6 +1117,15 @@ class ADVGateMLP:
         if numeric_mask is not None:
             num_mask_t = torch.from_numpy(numeric_mask.astype(np.float32)).to(self.device)
 
+        # probe set for live tqdm metrics
+        if X_val is not None and len(X_val) > 0:
+            m = min(self.cfg.probe_val_size, len(X_val))
+            probe_idx = np.random.choice(len(X_val), m, replace=False)
+            X_probe = X_val[probe_idx]
+            y_probe = y_val[probe_idx]
+        else:
+            X_probe, y_probe = None, None
+
         best_val = -np.inf
         bad_epochs = 0
         best_state = {k: v.cpu().clone() for k, v in self.hybrid.state_dict().items()}
@@ -980,6 +1135,7 @@ class ADVGateMLP:
             perm = np.random.permutation(n_train)
             epoch_loss_sum = 0.0
             pbar = tqdm(total=n_train, desc=f"Epoch {epoch+1}/{self.cfg.epochs}", leave=False, dynamic_ncols=True)
+            steps = 0
 
             i = 0
             while i < n_train:
@@ -999,14 +1155,37 @@ class ADVGateMLP:
                     else:
                         raise
                 epoch_loss_sum += batch_loss * (end - i)
-                pbar.update(end - i)
                 i = end
+                steps += 1
+
+                # live ACC/AUC snapshot on probe every few microbatches
+                if X_probe is not None and (steps % max(1, self.cfg.probe_every) == 0):
+                    self.hybrid.eval()
+                    proba_probe = self.predict_proba(X_probe, batch_size=min(len(X_probe), 8192))
+                    acc_probe = float(accuracy_score(y_probe, proba_probe.argmax(axis=1)))
+                    try:
+                        if self.n_classes == 2:
+                            auc_probe = float(roc_auc_score(y_probe, proba_probe[:, 1]))
+                        else:
+                            auc_probe = float(roc_auc_score(np.eye(self.n_classes)[y_probe], proba_probe,
+                                                            multi_class="ovr", average="macro"))
+                    except Exception:
+                        auc_probe = float("nan")
+                    pbar.set_postfix(loss=f"{batch_loss:.4f}", ACC=f"{acc_probe:.4f}", AUC=f"{auc_probe:.4f}")
+                    self.hybrid.train()
+
+                pbar.update(end - (i - bs))  # incremental
+
             pbar.close()
 
-            # epoch boundary: clear CUDA memory before validation
+            # fit/refresh teacher at epoch boundary
+            self._epochs_trained += 1
+            self._teacher_fit_if_needed(force=False)
+
+            # cleanup before validation
             self._cuda_epoch_cleanup()
 
-            # simple validation early stop on macro ROC (classifier only)
+            # validation early stop on macro ROC (classifier only)
             if X_val is not None and y_val is not None and len(X_val) > 0:
                 self.hybrid.eval()
                 proba = self.predict_proba(X_val, batch_size=self.cfg.eval_batch_size)
@@ -1019,7 +1198,9 @@ class ADVGateMLP:
             else:
                 val_score = - (epoch_loss_sum / n_train)
 
-            LOGGER.info("Epoch %d: val_score=%.5f", epoch + 1, val_score)
+            LOGGER.info("Epoch %d: val_score=%.5f | teacher_buf=%s",
+                        epoch + 1, val_score,
+                        None if self._teacher_buffer_y is None else int(self._teacher_buffer_y.shape[0]))
             if val_score > best_val:
                 best_val = val_score
                 bad_epochs = 0
@@ -1046,7 +1227,6 @@ class ADVGateMLP:
         )
         self.hybrid.tau_star.data.fill_(tau_star)
         self.tau_star = tau_star
-        # calc coverage & risk at tau_star (for logging)
         accept = s_c < self.tau_star
         cov = float(np.mean(accept))
         preds_c = logits_c.argmax(axis=1)
@@ -1056,7 +1236,6 @@ class ADVGateMLP:
         # Temperature scaling on calibration split
         T, nll_b, nll_a = self._fit_temperature(logits_c, y_cal.astype(np.int64))
         self.temperature = float(T)
-        # log ECE improvement too (before/after T)
         proba_before = F.softmax(torch.from_numpy(logits_c), dim=1).numpy()
         proba_after  = F.softmax(torch.from_numpy(logits_c) / T, dim=1).numpy()
         ece_b = expected_calibration_error(y_cal.astype(np.int64), proba_before, n_bins=15)
@@ -1090,7 +1269,94 @@ class ADVGateMLP:
             return s.unsqueeze(1)
         return self._eval_batched_numpy(X, fn, batch_size).squeeze(1).astype(np.float32)
 
+    # -------- fused export: scaler + gate + clf + tau* in one file -------- #
+
+    def export_torchscript_fused(self, preprocessor: TabularPreprocessor, out_file: Path) -> None:
+        """
+        Exports a single-file artifact with internal standardization.
+        Forward(x_raw) -> (s, logits) using stored mu/sigma and tau*.
+        """
+        class HybridWithScaler(nn.Module):
+            def __init__(self, hybrid: HybridModule, mu: np.ndarray, sigma: np.ndarray):
+                super().__init__()
+                self.hybrid = hybrid
+                self.register_buffer("mu", torch.from_numpy(mu.astype(np.float32)))
+                self.register_buffer("sigma", torch.from_numpy(np.where(sigma==0, 1.0, sigma).astype(np.float32)))
+
+            def forward(self, x_raw: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+                x = (x_raw - self.mu) / self.sigma
+                return self.hybrid(x)
+
+            @torch.no_grad()
+            def predict(self, x_raw: torch.Tensor) -> torch.Tensor:
+                s, logits = self.forward(x_raw)
+                preds = torch.argmax(logits, dim=1)
+                n_classes = logits.size(1)
+                out = preds.clone()
+                out[s >= self.hybrid.tau_star] = n_classes
+                return out
+
+            @torch.no_grad()
+            def predict_proba_extended(self, x_raw: torch.Tensor) -> torch.Tensor:
+                s, logits = self.forward(x_raw)
+                p = F.softmax(logits, dim=1)
+                p_nat = (1.0 - s).unsqueeze(-1) * p
+                p_adv = s.unsqueeze(-1)
+                return torch.cat([p_nat, p_adv], dim=1)
+
+        mu = np.zeros((self.d_in,), dtype=np.float32)
+        sigma = np.ones((self.d_in,), dtype=np.float32)
+        try:
+            if hasattr(preprocessor, "scaler") and hasattr(preprocessor.scaler, "mean_"):
+                mu = preprocessor.scaler.mean_.astype(np.float32)
+                sigma = preprocessor.scaler.scale_.astype(np.float32)
+        except Exception:
+            pass
+
+        fused = HybridWithScaler(self.hybrid, mu, sigma).to(self.device)
+        fused.eval()
+        dummy = torch.zeros(1, self.d_in, device=self.device)
+        scripted = torch.jit.trace(fused, dummy)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        scripted.save(str(out_file))
+        LOGGER.info("Saved fused TorchScript artifact with scaler and τ* → %s", out_file)
+
+    def export_onnx_fused(self, preprocessor: TabularPreprocessor, out_file: Path) -> None:
+        """ONNX export that includes scaler normalization."""
+        class HybridWithScalerForONNX(nn.Module):
+            def __init__(self, hybrid: HybridModule, mu: np.ndarray, sigma: np.ndarray):
+                super().__init__()
+                self.hybrid = hybrid
+                self.register_buffer("mu", torch.from_numpy(mu.astype(np.float32)))
+                self.register_buffer("sigma", torch.from_numpy(np.where(sigma==0, 1.0, sigma).astype(np.float32)))
+            def forward(self, x_raw: torch.Tensor):
+                x = (x_raw - self.mu) / self.sigma
+                s, logits = self.hybrid(x)
+                return s, logits
+
+        mu = np.zeros((self.d_in,), dtype=np.float32)
+        sigma = np.ones((self.d_in,), dtype=np.float32)
+        try:
+            if hasattr(preprocessor, "scaler") and hasattr(preprocessor.scaler, "mean_"):
+                mu = preprocessor.scaler.mean_.astype(np.float32)
+                sigma = preprocessor.scaler.scale_.astype(np.float32)
+        except Exception:
+            pass
+
+        fused = HybridWithScalerForONNX(self.hybrid, mu, sigma).to(self.device)
+        fused.eval()
+        dummy = torch.zeros(1, self.d_in, device=self.device)
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        torch.onnx.export(
+            fused, dummy, str(out_file),
+            input_names=["x_raw"], output_names=["s", "logits"],
+            dynamic_axes={"x_raw": {0: "batch"}, "s": {0: "batch"}, "logits": {0: "batch"}},
+            opset_version=13
+        )
+        LOGGER.info("Saved fused ONNX artifact with scaler and τ* → %s", out_file)
+
     def export_torchscript(self, out_file: Path) -> None:
+        """(legacy) export without scaler; prefer export_torchscript_fused."""
         self.hybrid.eval()
         dummy = torch.zeros(1, self.d_in, device=self.device)
         scripted = torch.jit.trace(self.hybrid, dummy)
@@ -1184,15 +1450,15 @@ class ADVGateMLP:
         with open(out_dir_model / "classification_report.txt", "w") as f:
             f.write(classification_report(y_test, preds_test, digits=4))
 
-        # confusion matrices (counts + row-normalized)
+        # NAT-only confusion matrices
         save_confusion(
             y_test, preds_test,
-            out_png_raw=out_dir_model / "confusion_matrix.png",
-            out_png_norm=out_dir_model / "confusion_matrix_normalized.png",
-            out_json=out_dir_model / "confusion_matrix.json"
+            out_png_raw=out_dir_model / "confusion_matrix_nat.png",
+            out_png_norm=out_dir_model / "confusion_matrix_nat_normalized.png",
+            out_json=out_dir_model / "confusion_matrix_nat.json"
         )
 
-        # acceptance-aware calibration (on accepted subset)
+        # acceptance-aware calibration on accepted subset
         s_test = self.gate_scores(X_test, batch_size=self.cfg.eval_batch_size)
         accept_mask = s_test < self.tau_star
         if accept_mask.any():
@@ -1207,21 +1473,72 @@ class ADVGateMLP:
 
         pr_roc = plot_roc_pr_ovr(y_test, proba_test, out_dir=out_dir_model)
 
-        # thresholds grid on validation (=cal) for record
+        # Risk–coverage curve on test
+        s_t, logits_t = self._predict_logits_and_gates_batched(X_test, batch_size=self.cfg.eval_batch_size)
+        _, rc_grid_test = grid_select_tau(
+            s_t.astype(np.float32), y_test.astype(np.int64), logits_t.astype(np.float32),
+            alpha=self.cfg.alpha_crc, delta=self.cfg.delta_crc
+        )
+        rc_grid_test.to_csv(out_dir_model / "risk_coverage_test.csv", index=False)
+        plot_risk_coverage(rc_grid_test, out_png=out_dir_model / "risk_coverage_test.png")
+
+        # ADV set (adaptive PGD) for detection & JSR
+        numeric_mask = preprocessor.numeric_mask_
+        X_adv = self._craft_adversarial_batched(
+            X_test, y_test, batch_size=max(256, self.cfg.eval_batch_size // 8), numeric_mask=numeric_mask, use_adaptive=True
+        )
+
+        # Gate detection curves (NAT vs ADV)
+        s_nat = s_test
+        s_adv = self.gate_scores(X_adv, batch_size=self.cfg.eval_batch_size)
+        y_det = np.concatenate([np.zeros_like(y_test), np.ones_like(y_test)]).astype(np.int64)
+        s_det = np.concatenate([s_nat, s_adv]).astype(np.float32)
+        gate_det = plot_gate_detection_curves(y_det, s_det, out_dir=out_dir_model)
+
+        # JSR at τ*
+        _, logits_adv = self._predict_logits_and_gates_batched(X_adv, batch_size=self.cfg.eval_batch_size)
+        preds_adv = logits_adv.argmax(axis=1)
+        evade = (s_adv < self.tau_star)
+        fooled = (preds_adv != y_test)
+        jsr = float(np.mean(evade & fooled))
+        adv_accept_rate = float(np.mean(evade))
+        nat_false_reject = float(np.mean(s_nat >= self.tau_star))
+        with open(out_dir_model / "adv_metrics.json", "w") as f:
+            json.dump(
+                {"JSR_adaptive": jsr, "adv_accept_rate": adv_accept_rate, "nat_false_reject_rate": nat_false_reject},
+                f, indent=2
+            )
+
+        # (n+1) confusion on NAT∪ADV mixture
+        y_mix_true = np.concatenate([y_test, np.full_like(y_test, self.n_classes, dtype=np.int64)])
+        X_mix = np.concatenate([X_test, X_adv], axis=0).astype(np.float32)
+        y_mix_pred = self.predict(X_mix, batch_size=self.cfg.eval_batch_size)
+        save_confusion(
+            y_mix_true, y_mix_pred,
+            out_png_raw=out_dir_model / "confusion_matrix_n_plus_1.png",
+            out_png_norm=out_dir_model / "confusion_matrix_n_plus_1_normalized.png",
+            out_json=out_dir_model / "confusion_matrix_n_plus_1.json"
+        )
+
+        # CRC thresholds grid on validation (=cal) for record
         s_val, logits_val = self._predict_logits_and_gates_batched(X_val, batch_size=self.cfg.eval_batch_size)
         _, df_grid = grid_select_tau(s_val.astype(np.float32), y_val.astype(np.int64), logits_val.astype(np.float32))
         df_grid.to_csv(out_dir_model / "thresholds_val.csv", index=False)
 
+        # Aggregate metrics
         merged = {}
         merged.update({f"train_{k}": v for k, v in metrics_train.items()})
         merged.update({f"val_{k}": v for k, v in metrics_val.items()})
         merged.update({f"test_{k}": v for k, v in metrics_test.items()})
         merged.update({f"{k}": v for k, v in pr_roc.items()})
+        merged.update(gate_det)
         merged["tau_star"] = float(self.tau_star)
         merged["temperature"] = float(self.temperature)
+        merged["JSR_adaptive"] = jsr
         with open(out_dir_model / "metrics.json", "w") as f:
             json.dump(merged, f, indent=2)
 
+        # Permutation importance on validation
         def proba_fn(Xnp: NDArray[np.float32]) -> NDArray[np.float32]:
             return self.predict_proba(Xnp, batch_size=self.cfg.eval_batch_size)
 
@@ -1234,6 +1551,7 @@ class ADVGateMLP:
         plt.savefig(out_dir_model / "feature_importance.png", dpi=160)
         plt.close()
 
+        # Model spec dump
         with open(out_dir_model / "model_spec.json", "w") as f:
             json.dump(
                 {
@@ -1260,6 +1578,10 @@ class ADVGateMLP:
                     "crc": {"alpha": self.cfg.alpha_crc, "delta": self.cfg.delta_crc},
                     "tau_star": float(self.tau_star),
                     "temperature": float(self.temperature),
+                    "artifact": {
+                        "torchscript_fused": "hybrid_fused.pt (mu,sigma,gate,clf,tau*)",
+                        "onnx_fused": "hybrid_fused.onnx (mu,sigma,gate,clf,tau*)"
+                    }
                 },
                 f,
                 indent=2,
@@ -1273,7 +1595,8 @@ class ADVGateMLP:
 def compute_label_stats(y: NDArray[np.int64]) -> Dict[str, float]:
     vals, counts = np.unique(y, return_counts=True)
     p = counts / counts.sum()
-    return {"counts": {int(v): int(c) for v, c in zip(vals, counts)}, "proportions": {int(v): float(pi) for v, pi in zip(vals, p)}}
+    return {"counts": {int(v): int(c) for v, c in zip(vals, counts)},
+            "proportions": {int(v): float(pi) for v, pi in zip(vals, p)}}
 
 def detect_outliers_z(df_num: pd.DataFrame, z: float = 4.0) -> Dict[str, int]:
     out = {}

@@ -1,0 +1,28 @@
+[
+  {
+    "name": "LightGBM",
+    "accuracy": 0.9783492435887065,
+    "precision": 0.9996953533366827,
+    "recall": 0.9564975045000819,
+    "f1": 0.9776194682402379,
+    "auroc": 0.9954485171719031,
+    "avg_precision": 0.996523378398537,
+    "meta": {
+      "device": "cpu",
+      "best_iteration": 3990
+    }
+  },
+  {
+    "name": "LogisticRegression",
+    "accuracy": 0.7036318865787557,
+    "precision": 0.8455497613186154,
+    "recall": 0.49003334151530026,
+    "f1": 0.6204744191166235,
+    "auroc": 0.7026729040868924,
+    "avg_precision": 0.7613675817594776,
+    "meta": {
+      "device": "cpu",
+      "best_iteration": null
+    }
+  }
+]

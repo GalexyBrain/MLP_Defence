@@ -1,54 +1,46 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Adversarial evaluation for Residual-MLP (tabular, binary): FGSM and PGD (L∞).
+attack_baseLine.py — Adversarial evaluation for Residual-MLP (tabular, binary)
+FGSM, I-FGSM & PGD (L∞), with robust artifact loading and feature/split validation.
 
-- Reconstructs the exact model from <spec_results_dir>/<Model>/model_spec.json if present
-  (default spec_results_dir == results_dir used by trainer).
-- If spec is missing, reconstructs the model from CONFIG/CLI hyperparameters (fallback).
-- Loads scaler and feature ordering from models/_global_dl
-- Uses saved stratified split indices to choose split
-- Runs FGSM and PGD in *scaled* feature space (post-StandardScaler)
-- Optional clamping of adversarial examples:
-    --clip-mode none | train_minmax | std_k
-    - train_minmax: clamp per-feature to [min_train_scaled, max_train_scaled]
-    - std_k: clamp per-feature to [-k, +k] in scaled space
-- Optional random start for PGD inside the L∞ ball
-- Saves clean & adversarial metrics and summary CSV under:
-    <results_dir>/<Model>/_adv/
+Key robustness improvements:
+- Accepts multiple schemas for feature_columns.json:
+    * ["f1","f2",...] OR [{"name":"f1"}, ...] OR {"feature_columns":[...]} / {"columns":[...]} / {"features":[...]}
+- Validates and reorders features to EXACT training order when possible.
+- Verifies in_dim against model_spec.json; raises helpful errors if mismatch.
+- Accepts many split_indices.json key variants (train_idx/trainIndices/train/etc.).
+- Clear logs & saved attack_config.json; prevents silent accuracy collapse.
 
-Outputs:
+Outputs (under <results_dir>/<Model>/_adv):
 - metrics_clean.json
 - metrics_fgsm_eps{...}.json
+- metrics_ifgsm_eps{...}_a{...}_s{...}.json
 - metrics_pgd_eps{...}_a{...}_s{...}.json
+- sample_adv_{fgsm/ifgsm/pgd}_*.csv
 - attack_summary.csv
-- sample_adv_*.csv (first N examples with norms)
+- attack_config.json
 
-Expected trainer artifacts:
-- models/_global_dl/scaler.joblib
-- models/_global_dl/feature_columns.json
-- models/_global_dl/split_indices.json
-- models/<Model>/model.pt     (state_dict)
-- results/<Model>/model_spec.json  (preferred; used to rebuild net exactly)
-
-Run example:
-python attack_baseLine.py \
-  --csv features_extracted.csv \
-  --label-col label \
-  --models-dir models \
-  --results-dir results_baseLineMLP_training \
-  --model-name DL-MLP \
-  --split test \
-  --fgsm-eps 0.05 \
-  --pgd-eps 0.10 \
-  --pgd-alpha 0.02 \
-  --pgd-steps 10 \
-  --clip-mode std_k --clip-k 6
+Defaults set to run with:
+    --csv features_extracted.csv
+    --label-col label
+    --models-dir models
+    --results-dir results_attack_BaseLine
+    --spec-results-dir results_baseLineMLP_training
+    --model-name DL-MLP
+    --split test
+    --fgsm-eps 0.5
+    --pgd-eps 0.50
+    --pgd-alpha 0.05
+    --pgd-steps 15
+    --pgd-random-start
+    --clip-mode std_k --clip-k 6
 """
 
 from pathlib import Path
 from datetime import datetime, timezone
 import os, json, math, argparse, warnings, random
+from typing import List, Dict, Any, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -68,16 +60,14 @@ from torch.utils.data import DataLoader, TensorDataset
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 
-# -------------------- Default CONFIG (editable like your trainer) --------------------
-CONFIG = {
+# -------------------- Default CONFIG --------------------
+CONFIG: Dict[str, Any] = {
     # Data & I/O
     "dataset_csv": "features_extracted.csv",
     "label_col": "label",
     "models_dir": "models",
-    # IMPORTANT: point this to the SAME results dir used by training (so spec is found)
-    "results_dir": "results_baseLineMLP_training",
-    # If you wrote specs somewhere else, set this; by default it equals results_dir
-    "spec_results_dir": None,
+    "results_dir": "results_attack_BaseLine",
+    "spec_results_dir": "results_baseLineMLP_training",  # trainer's results dir (for model_spec.json)
     "model_name": "DL-MLP",
     "split": "test",                       # train|val|test
     "batch_size": 8192,
@@ -85,10 +75,13 @@ CONFIG = {
     "random_state": 42,
 
     # Attacks
-    "fgsm_eps": 0.0,                       # 0 disables FGSM
-    "pgd_eps": 0.0,                        # 0 disables PGD
-    "pgd_alpha": 0.01,
-    "pgd_steps": 10,
+    "fgsm_eps": 0.5,                       # 0 disables FGSM
+    "ifgsm_eps": 0.0,                      # 0 disables I-FGSM (enable with >0)
+    "ifgsm_alpha": 0.0,                    # if <=0, auto-set to eps/steps
+    "ifgsm_steps": 15,
+    "pgd_eps": 0.50,                       # 0 disables PGD
+    "pgd_alpha": 0.05,
+    "pgd_steps": 15,
     "pgd_random_start": True,
 
     # Clamping: none|train_minmax|std_k
@@ -99,7 +92,7 @@ CONFIG = {
     "save_samples": 200,
 
     # ---- Fallback model hyperparams (used only if spec is missing) ----
-    "fallback_hidden": [2048, 2048, 1024, 1024, 1024, 512, 512, 512, 256, 256, 128],
+    "fallback_hidden": [512, 512, 256, 256, 128],
     "fallback_dropout": 0.2,
     "fallback_activation": "relu",         # relu|gelu|silu
     "fallback_use_batchnorm": True,
@@ -129,6 +122,93 @@ def seed_everything(seed: int):
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+# -------------------- Robust loaders --------------------
+def load_feature_columns(feat_path: Path, df_cols: List[str], label_col: str) -> List[str]:
+    """
+    Accepts any of:
+      - ["f1","f2",...]
+      - [{"name":"f1"}, {"name":"f2"}, ...]
+      - {"feature_columns":[...]} or {"columns":[...]} or {"features":[...]}
+    Returns a clean ordered list of feature names, guaranteed to exclude label_col.
+    """
+    raw = json.loads(feat_path.read_text(encoding="utf-8"))
+    candidate: Optional[List[str]] = None
+
+    def normalize_list(x):
+        out = []
+        for item in x:
+            if isinstance(item, str):
+                out.append(item)
+            elif isinstance(item, dict) and "name" in item and isinstance(item["name"], str):
+                out.append(item["name"])
+            else:
+                raise ValueError(f"Unsupported feature entry in list: {item!r}")
+        return out
+
+    if isinstance(raw, list):
+        candidate = normalize_list(raw)
+    elif isinstance(raw, dict):
+        for key in ["feature_columns", "columns", "features"]:
+            if key in raw:
+                if isinstance(raw[key], list):
+                    candidate = normalize_list(raw[key])
+                    break
+        if candidate is None and len(raw) == 1:
+            only_key = next(iter(raw.keys()))
+            if isinstance(raw[only_key], list):
+                candidate = normalize_list(raw[only_key])
+    else:
+        raise TypeError(f"feature_columns.json must be list or dict, got {type(raw).__name__}")
+
+    if candidate is None or not candidate:
+        raise ValueError("Could not parse any feature columns from feature_columns.json")
+
+    # Ensure label not included
+    candidate = [c for c in candidate if c != label_col]
+
+    # Keep only columns that actually exist in the CSV; hard error on missing
+    missing = [c for c in candidate if c not in df_cols]
+    if missing:
+        raise ValueError(
+            "The following features from feature_columns.json are missing in the CSV: "
+            + ", ".join(missing)
+        )
+    return candidate
+
+def extract_indices(split_dict: Dict[str, Any], target: str, n: int) -> List[int]:
+    """
+    Return positional indices for 'train'/'val'/'test' from a flexible split_indices.json.
+    Tries many common key variants. Falls back to full range if not found (with a warning).
+    """
+    variants = {
+        "train": ["train_idx", "train_indices", "train", "tr_idx", "tr_indices"],
+        "val":   ["val_idx", "val_indices", "validation_idx", "validation_indices", "val", "valid", "cal_idx", "cal_indices"],
+        "test":  ["test_idx", "test_indices", "test", "te_idx", "te_indices"]
+    }
+    for key in variants[target]:
+        if key in split_dict:
+            idx = split_dict[key]
+            if isinstance(idx, list):
+                return idx
+    for v in split_dict.values():
+        if isinstance(v, dict):
+            for key in variants[target]:
+                if key in v and isinstance(v[key], list):
+                    return v[key]
+    print(f"[WARN] Could not find indices for split='{target}' in split_indices.json; using full dataset range [0..{n-1}]")
+    return list(range(n))
+
+def intersect_and_reorder(feature_cols: List[str], df_cols: List[str]) -> List[str]:
+    """
+    If CSV contains a superset or different order, reorder to feature_cols; ensure all present.
+    """
+    missing = [c for c in feature_cols if c not in df_cols]
+    if missing:
+        raise ValueError(
+            "CSV is missing columns required by the trained model: " + ", ".join(missing)
+        )
+    return feature_cols
 
 # -------------------- Metrics --------------------
 def expected_calibration_error(y_true, y_prob, n_bins=15):
@@ -170,7 +250,7 @@ def rich_metrics(y_true, y_score, y_pred, proba=None, ece_bins=15):
         out["brier"] = None; out["log_loss_ce"] = None; out["ece"] = None
     return out
 
-# -------------------- Model (exactly mirrors trainer) --------------------
+# -------------------- Model --------------------
 class ResidualBlock(nn.Module):
     """Two-layer MLP block with optional projection for mismatched dims."""
     def __init__(self, in_dim, out_dim, p_drop=0.2, activation="relu", use_bn=True):
@@ -224,7 +304,7 @@ class MLPNet(nn.Module):
     def forward(self, x):
         return self.head(self.backbone(x)).squeeze(-1)
 
-# -------------------- Adversarial attacks (FGSM & PGD L∞) --------------------
+# -------------------- Adversarial attacks --------------------
 @torch.no_grad()
 def predict_proba(model, loader, device):
     model.eval()
@@ -238,10 +318,8 @@ def predict_proba(model, loader, device):
     return np.concatenate(outs), np.concatenate(labs)
 
 def clamp_features(x_adv, x0, eps, clip_mode, clip_data):
-    """Project to L∞ ball around x0 and (optionally) clamp to box."""
-    # L∞ projection around the original point x0
+    """Project to L∞ ball around x0 and (optionally) clamp to box in scaled space."""
     x_adv = torch.max(torch.min(x_adv, x0 + eps), x0 - eps)
-    # Optional domain clamping in scaled space
     if clip_mode == "train_minmax":
         lo, hi = clip_data["min"], clip_data["max"]  # tensors [F]
         x_adv = torch.max(torch.min(x_adv, hi), lo)
@@ -294,9 +372,19 @@ def pgd_batch(model, xb, yb, eps, alpha, steps, clip_mode, clip_data, random_sta
         x_adv = clamp_features(x_adv.detach(), x0, eps, clip_mode, clip_data)
     return x_adv.detach()
 
+def ifgsm_batch(model, xb, yb, eps, alpha, steps, clip_mode, clip_data):
+    """
+    I-FGSM (Kurakin et al. 2016): same update rule as PGD but NO random start.
+    If alpha <= 0, we set alpha = eps / steps.
+    """
+    if alpha is None or alpha <= 0:
+        alpha = float(eps) / float(max(steps, 1))
+    return pgd_batch(model, xb, yb, eps=eps, alpha=alpha, steps=steps,
+                     clip_mode=clip_mode, clip_data=clip_data, random_start=False)
+
 # -------------------- Argparse --------------------
 def build_arg_parser():
-    p = argparse.ArgumentParser(description="FGSM/PGD adversarial evaluation for Residual-MLP (tabular).")
+    p = argparse.ArgumentParser(description="FGSM / I-FGSM / PGD adversarial evaluation for Residual-MLP (tabular).")
     # Data & I/O
     p.add_argument("--csv", type=str, default=CONFIG["dataset_csv"])
     p.add_argument("--label-col", type=str, default=CONFIG["label_col"])
@@ -315,7 +403,15 @@ def build_arg_parser():
     p.add_argument("--fgsm-eps", type=float, default=CONFIG["fgsm_eps"],
                    help="If > 0, run FGSM with this epsilon (scaled space).")
 
-    # PGDhz
+    # I-FGSM
+    p.add_argument("--ifgsm-eps", type=float, default=CONFIG["ifgsm_eps"],
+                   help="If > 0, run I-FGSM with this epsilon (scaled space).")
+    p.add_argument("--ifgsm-alpha", type=float, default=CONFIG["ifgsm_alpha"],
+                   help="Step size for I-FGSM; if <=0, uses eps/steps.")
+    p.add_argument("--ifgsm-steps", type=int, default=CONFIG["ifgsm_steps"],
+                   help="Number of I-FGSM steps.")
+
+    # PGD
     p.add_argument("--pgd-eps", type=float, default=CONFIG["pgd_eps"],
                    help="If > 0, run PGD with this epsilon (scaled space).")
     p.add_argument("--pgd-alpha", type=float, default=CONFIG["pgd_alpha"],
@@ -346,7 +442,6 @@ def build_arg_parser():
 
 def apply_args_to_config(cfg, args):
     d = vars(args); cfg.update(d)
-    # hidden dims only used if spec missing
     parsed = parse_hidden(d.get("hidden_dims", ""))
     cfg["_fallback_hidden_overridden"] = parsed is not None and len(parsed or []) > 0
     if cfg["_fallback_hidden_overridden"]:
@@ -364,14 +459,15 @@ def main():
 
     # Paths
     models_root = Path(cfg["models_dir"])
-    # Spec reading dir:
     spec_root = Path(cfg["spec_results_dir"]) if cfg["spec_results_dir"] else Path(cfg["results_dir"])
-    # Adv outputs are written to results_dir/<Model>/_adv
     results_root = Path(cfg["results_dir"])
     global_models = models_root / "_global_dl"
     model_dir = models_root / cfg["model_name"]
     result_model_dir = results_root / cfg["model_name"]
     adv_dir = ensure_dir(result_model_dir / "_adv")
+
+    # Save config snapshot for reproducibility
+    save_json({k: (str(v) if isinstance(v, Path) else v) for k, v in cfg.items()}, adv_dir / "attack_config.json")
 
     # ---- Load scaler, features, indices
     scaler_path = global_models / "scaler.joblib"
@@ -380,9 +476,6 @@ def main():
     assert scaler_path.exists(), f"Missing scaler: {scaler_path}"
     assert feat_path.exists(), f"Missing feature_columns: {feat_path}"
     assert split_idx_path.exists(), f"Missing split indices: {split_idx_path}"
-    scaler: StandardScaler = joblib.load(scaler_path)
-    feature_cols = json.loads(feat_path.read_text(encoding="utf-8"))["feature_columns"]
-    split_idx = json.loads(split_idx_path.read_text(encoding="utf-8"))
 
     # ---- Load CSV
     csv_path = Path(cfg["csv"])
@@ -390,7 +483,20 @@ def main():
     df = pd.read_csv(csv_path)
     assert cfg["label_col"] in df.columns, f"Missing label column: {cfg['label_col']}"
 
-    # Label mapping as in trainer
+    # Parse features robustly from JSON and validate against CSV
+    feature_cols_json = load_feature_columns(feat_path, list(df.columns), cfg["label_col"])
+
+    # ---- Read split indices (robust)
+    split_idx_raw = json.loads(split_idx_path.read_text(encoding="utf-8"))
+    n_rows = len(df)
+    if cfg["split"] == "train":
+        idx = extract_indices(split_idx_raw, "train", n_rows)
+    elif cfg["split"] == "val":
+        idx = extract_indices(split_idx_raw, "val", n_rows)
+    else:
+        idx = extract_indices(split_idx_raw, "test", n_rows)
+
+    # ---- Label mapping
     def map_label(v):
         if isinstance(v, (int, np.integer)): return int(v)
         s = str(v).strip().lower()
@@ -398,72 +504,90 @@ def main():
 
     df[cfg["label_col"]] = df[cfg["label_col"]].apply(map_label).astype(np.int64)
 
-    # ---- Choose split (use iloc because indices are positional)
-    if cfg["split"] == "train": idx = split_idx["train_idx"]
-    elif cfg["split"] == "val": idx = split_idx["val_idx"]
-    else: idx = split_idx["test_idx"]
+    # ---- Load / verify model spec (if exists)
+    spec_path = spec_root / cfg["model_name"] / "model_spec.json"
+    spec = None
+    if spec_path.exists():
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        in_dim_spec = int(spec["in_dim"])
+        print(f"[MODEL] Spec loaded: {spec_path} (in_dim={in_dim_spec})")
+    else:
+        print(f"[WARN] model_spec.json NOT found at {spec_path}")
+        print("      Reconstructing from CLI/CONFIG. If unintended, pass --spec-results-dir to where training wrote specs.")
+        in_dim_spec = None
 
+    # Finalize feature order to EXACT training order:
+    feature_cols = intersect_and_reorder(feature_cols_json, list(df.columns))
+
+    # If spec has in_dim, enforce dimensionality match here (pre-scaler)
+    if in_dim_spec is not None and len(feature_cols) != in_dim_spec:
+        raise ValueError(
+            f"Feature dimension mismatch: feature_columns.json gives {len(feature_cols)} features "
+            f"but model_spec.json expects in_dim={in_dim_spec}. "
+            f"Fix your feature_columns.json or ensure you are pointing to the correct training artifacts."
+        )
+
+    # ---- Prepare X/y with chosen split (iloc = positional)
     X_raw = df.iloc[idx][feature_cols].to_numpy(dtype=np.float32)
     y = df.iloc[idx][cfg["label_col"]].to_numpy(dtype=np.int64)
+
+    # ---- Load scaler and transform
+    scaler: StandardScaler = joblib.load(scaler_path)
     X = scaler.transform(X_raw).astype(np.float32)
 
     # ---- Optional clip bounds pre-computation
     clip_data = {}
     if cfg["clip_mode"] == "train_minmax":
-        train_idx = split_idx["train_idx"]
+        train_idx = extract_indices(split_idx_raw, "train", n_rows)
         X_train_raw = df.iloc[train_idx][feature_cols].to_numpy(dtype=np.float32)
         X_train_scaled = scaler.transform(X_train_raw).astype(np.float32)
-        x_min = torch.from_numpy(np.min(X_train_scaled, axis=0)).to(device)
-        x_max = torch.from_numpy(np.max(X_train_scaled, axis=0)).to(device)
-        clip_data = {"min": x_min, "max": x_max}
+        x_min = torch.from_numpy(np.min(X_train_scaled, axis=0))
+        x_max = torch.from_numpy(np.max(X_train_scaled, axis=0))
+        clip_data = {"min": x_min.to(device), "max": x_max.to(device)}
     elif cfg["clip_mode"] == "std_k":
         clip_data = {"k": float(cfg["clip_k"])}
 
     # ---- DataLoader
     ds = TensorDataset(torch.from_numpy(X), torch.from_numpy(y))
-    loader = DataLoader(ds, batch_size=int(cfg["batch_size"]), shuffle=False,
-                        num_workers=int(cfg["num_workers"]), pin_memory=(device.type=="cuda"))
+    loader = DataLoader(
+        ds,
+        batch_size=int(cfg["batch_size"]),
+        shuffle=False,
+        num_workers=int(cfg["num_workers"]),
+        pin_memory=(device.type == "cuda")
+    )
 
-    # ---- Load/Rebuild model
-    # Preferred: read spec from spec_root/<Model>/model_spec.json
-    spec_path = spec_root / cfg["model_name"] / "model_spec.json"
-    spec = None
-    if spec_path.exists():
-        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    # ---- Build model & load weights
+    if spec is not None:
         in_dim = int(spec["in_dim"])
         hidden = list(spec["hidden"])
-        activation = spec["activation"]
-        use_bn = bool(spec["use_batchnorm"])
-        use_residual = bool(spec["use_residual"])
-        dropout = float(spec["dropout"])
-        print(f"[MODEL] Spec loaded from {spec_path}")
+        activation = spec.get("activation", "relu")
+        use_bn = bool(spec.get("use_batchnorm", True))
+        use_residual = bool(spec.get("use_residual", True))
+        dropout = float(spec.get("dropout", 0.2))
     else:
-        # Fallback: reconstruct from provided hyperparams
         in_dim = len(feature_cols)
         hidden = list(cfg["fallback_hidden"])
         activation = cfg["activation"]
         use_bn = bool(cfg["use_batchnorm"])
         use_residual = bool(cfg["use_residual"])
         dropout = float(cfg["dropout"])
-        print(f"[WARN] model_spec.json NOT found at {spec_path}")
-        print(f"       Reconstructing from CLI/CONFIG. If this is unintended, pass --spec-results-dir to where training wrote specs.")
 
-    # Build model and load checkpoint
     model = MLPNet(in_dim=in_dim, hidden=hidden, p_drop=dropout,
                    activation=activation, use_batchnorm=use_bn, use_residual=use_residual).to(device)
+
     ckpt_path = model_dir / "model.pt"
     assert ckpt_path.exists(), f"Missing checkpoint: {ckpt_path}"
     state = torch.load(ckpt_path, map_location=device)
     model.load_state_dict(state, strict=True)
     model.eval()
-    print(f"[MODEL] Loaded {cfg['model_name']} | hidden={hidden} | residual={use_residual} | act={activation} | bn={use_bn}")
+    print(f"[MODEL] Loaded {cfg['model_name']} | in_dim={in_dim} | hidden={hidden} | residual={use_residual} | act={activation} | bn={use_bn}")
 
     # ---- Evaluate clean
     clean_probs, labels = predict_proba(model, loader, device)
     clean_preds = (clean_probs >= 0.5).astype(np.int64)
     clean_metrics = rich_metrics(labels, clean_probs, clean_preds, proba=clean_probs, ece_bins=15)
     clean_metrics.update({"split": cfg["split"], "timestamp": now_iso(), "attack": "clean"})
-    adv_dir = ensure_dir(results_root / cfg["model_name"] / "_adv")
     save_json(clean_metrics, adv_dir / "metrics_clean.json")
     print(f"[CLEAN] acc={clean_metrics['accuracy']:.4f} auc={clean_metrics['roc_auc']} f1={clean_metrics['f1']:.4f}")
 
@@ -485,8 +609,7 @@ def main():
         eps = float(cfg["fgsm_eps"])
         y_all = []; prob_all = []; pred_all = []
         l2_norms = []; linf_norms = []
-        saved_rows = []
-        processed = 0
+        saved_rows = []; processed = 0
 
         for xb_cpu, yb_cpu in loader:
             xb = xb_cpu.to(device).float()
@@ -507,7 +630,6 @@ def main():
             linf_norms.append(np.max(np.abs(delta), axis=1))
             l2_norms.append(np.linalg.norm(delta, ord=2, axis=1))
 
-            # Save a few sample norms
             if len(saved_rows) < int(cfg["save_samples"]):
                 n_take = min(int(cfg["save_samples"]) - len(saved_rows), len(xb_cpu))
                 for i in range(n_take):
@@ -541,6 +663,73 @@ def main():
 
         print(f"[FGSM eps={eps}] acc={metrics['accuracy']:.4f} auc={metrics['roc_auc']} f1={metrics['f1']:.4f}")
 
+    # ---- I-FGSM ----
+    if cfg["ifgsm_eps"] and float(cfg["ifgsm_eps"]) > 0.0:
+        eps = float(cfg["ifgsm_eps"])
+        steps = int(cfg["ifgsm_steps"])
+        alpha = float(cfg["ifgsm_alpha"]) if cfg["ifgsm_alpha"] is not None else 0.0
+        if alpha <= 0:
+            alpha = eps / float(max(steps, 1))
+
+        y_all = []; prob_all = []; pred_all = []
+        l2_norms = []; linf_norms = []
+        saved_rows = []; processed = 0
+
+        for xb_cpu, yb_cpu in loader:
+            xb = xb_cpu.to(device).float()
+            yb = yb_cpu.to(device).float()
+
+            x_adv = ifgsm_batch(model, xb, yb, eps=eps, alpha=alpha, steps=steps,
+                                clip_mode=cfg["clip_mode"], clip_data=clip_data)
+
+            with torch.no_grad():
+                logits = model(x_adv)
+                probs = sig(logits).cpu().numpy()
+            preds = (probs >= 0.5).astype(np.int64)
+
+            prob_all.append(probs)
+            pred_all.append(preds)
+            y_all.append(yb_cpu.numpy())
+
+            delta = (x_adv - xb).detach().cpu().numpy()
+            linf_norms.append(np.max(np.abs(delta), axis=1))
+            l2_norms.append(np.linalg.norm(delta, ord=2, axis=1))
+
+            if len(saved_rows) < int(cfg["save_samples"]):
+                n_take = min(int(cfg["save_samples"]) - len(saved_rows), len(xb_cpu))
+                for i in range(n_take):
+                    saved_rows.append({
+                        "idx": int(processed + i),
+                        "y": int(yb_cpu[i].item()),
+                        "linf": float(np.max(np.abs(delta[i]))),
+                        "l2": float(np.linalg.norm(delta[i], ord=2))
+                    })
+            processed += len(xb_cpu)
+
+        probs = np.concatenate(prob_all)
+        preds = np.concatenate(pred_all)
+        ys = np.concatenate(y_all)
+
+        metrics = rich_metrics(ys, probs, preds, proba=probs, ece_bins=ece_bins)
+        metrics.update({
+            "attack": "ifgsm",
+            "eps": eps, "alpha": alpha, "steps": steps,
+            "clip_mode": cfg["clip_mode"],
+            "split": cfg["split"],
+            "timestamp": now_iso(),
+            "delta_linf_mean": float(np.mean(np.concatenate(linf_norms))),
+            "delta_l2_mean": float(np.mean(np.concatenate(l2_norms))),
+        })
+        save_json(metrics, adv_dir / f"metrics_ifgsm_eps{eps}_a{alpha}_s{steps}.json")
+        add_summary_row("ifgsm", {"eps": eps, "alpha": alpha, "steps": steps,
+                                  "split": cfg["split"], "clip_mode": cfg["clip_mode"]}, metrics)
+
+        if saved_rows:
+            pd.DataFrame(saved_rows).to_csv(adv_dir / f"sample_adv_ifgsm_eps{eps}_a{alpha}_s{steps}.csv", index=False)
+
+        print(f"[I-FGSM eps={eps}, alpha={alpha}, steps={steps}] "
+              f"acc={metrics['accuracy']:.4f} auc={metrics['roc_auc']} f1={metrics['f1']:.4f}")
+
     # ---- PGD ----
     if cfg["pgd_eps"] and float(cfg["pgd_eps"]) > 0.0:
         eps = float(cfg["pgd_eps"])
@@ -550,8 +739,7 @@ def main():
 
         y_all = []; prob_all = []; pred_all = []
         l2_norms = []; linf_norms = []
-        saved_rows = []
-        processed = 0
+        saved_rows = []; processed = 0
 
         for xb_cpu, yb_cpu in loader:
             xb = xb_cpu.to(device).float()
@@ -615,7 +803,6 @@ def main():
         print(f"[OK] Wrote summary -> {adv_dir/'attack_summary.csv'}")
 
 if __name__ == "__main__":
-    # CUDA hygiene (same posture as trainer)
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if torch.cuda.is_available():
         try:

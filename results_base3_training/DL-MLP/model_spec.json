@@ -19,16 +19,11 @@
   "lr": 0.0003,
   "weight_decay": 1e-05,
   "scheduler": "plateau",
-  "scheduler_params": {
-    "factor": 0.5,
-    "patience": 1,
-    "min_lr": 1e-05
-  },
   "batch_size": 8192,
   "epochs": 100,
   "random_state": 42,
   "parameters": 5740035,
-  "timestamp": "2025-10-13T18:56:30.073330+00:00",
+  "timestamp": "2025-10-24T15:03:36.405376+00:00",
   "feature_columns": [
     "url_length",
     "digit_count",

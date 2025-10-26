@@ -26,7 +26,7 @@
   "random_start": true,
   "clip_mode": "std_k",
   "split": "test",
-  "timestamp": "2025-10-12T17:59:35.577004+00:00",
+  "timestamp": "2025-10-24T17:38:07.442189+00:00",
   "delta_linf_mean": 0.5473232269287109,
   "delta_l2_mean": 2.016411781311035
 }

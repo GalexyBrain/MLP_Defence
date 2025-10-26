@@ -1,261 +1,167 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-MLP-only multiclass trainer (0=benign, 1=malicious, 2=ADV) — OOM-safe, DL-style diagnostics.
+attack_evuluate_base3.py
 
-Outputs:
-- Train-only scaler and shared 70/10/20 split indices (models_dir/_global)
-- Global diagnostics (results_dir/_global):
-    data_quality.json, drift_report.csv/json, outliers.json, label_stats.json, class_weights.json
-- Per-model diagnostics (results_dir/<Model>/):
-    metrics_train.json, metrics_val.json, metrics_test.json
-    thresholds_val_class_<c>.csv, metrics_test_at_opt_threshold_class_<c>.json
-    confusion_matrix.json/.png, roc_curve.png (OvR, all classes), pr_curve.png (OvR, all classes),
-    calibration.png (+ calibration_stats.txt), legacy metrics.json, classification_report.txt
-    feature_importance.csv/.png  (permutation ΔAUC_ovr)
-- Generalization gaps (train↔val/test for acc and AUC_ovr)
-- model_spec.json persisted (architecture, optimizer, etc.)
+3-class robustness eval (labels {0,1,2}) with and without detector.
+Adversarial examples are crafted in the 3-class z-space using a *linear surrogate*
+trained on a separate binary dataset `features_extracted.csv`.
 
-Notes:
-- Residual blocks with projection when dims change (toggle via --no-residual)
-- Early stopping on VAL macro-F1; ReduceLROnPlateau on VAL macro-F1
-- Attentive to Python 3.13 DataLoader quirks (workers=0 default; pin_memory toggle)
+Key requirements satisfied
+--------------------------
+- Uses your existing 3-class model (DL-MLP) saved as a state_dict at:
+      models_base3_mlp/DL-MLP/model.pt
+  and its architecture spec at:
+      results_base3_training/DL-MLP/model_spec.json
+- No CLI. One config dict (CFG) controls everything.
+- With/without detector evaluation for FGSM / IFGSM / PGD.
+- Detector loaded from models/Defense-LGBM.
+- Attacks crafted by a binary surrogate trained on features_extracted.csv.
+- Saves flat JSON files:
+      results_defence_base3/without_detector/{FGSM,IFGSM,PGD}.json
+      results_defence_base3/with_detector/{FGSM,IFGSM,PGD}.json
 """
 
 from __future__ import annotations
 from pathlib import Path
 from datetime import datetime, timezone
-import argparse, json, warnings, os, time, gc, sys, math, random, traceback
+import json, warnings, random, os
 
 import numpy as np
 import pandas as pd
 import joblib
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler, label_binarize
-from sklearn.utils.class_weight import compute_class_weight
-from sklearn.metrics import (
-    accuracy_score, precision_score, recall_score, f1_score,
-    balanced_accuracy_score, matthews_corrcoef, cohen_kappa_score,
-    confusion_matrix, classification_report, log_loss,
-    roc_auc_score, average_precision_score,
-    RocCurveDisplay, PrecisionRecallDisplay, ConfusionMatrixDisplay,
-    roc_curve, precision_recall_curve
-)
-from sklearn.ensemble import IsolationForest
-
 warnings.filterwarnings("ignore", category=UserWarning)
 warnings.filterwarnings("ignore", category=FutureWarning)
 
+# sklearn
+from sklearn.metrics import (
+    accuracy_score, precision_score, recall_score, f1_score,
+    balanced_accuracy_score, confusion_matrix
+)
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import train_test_split
+
+# torch (required for DL-MLP forward pass)
 import torch
 import torch.nn as nn
-from torch.utils.data import DataLoader, TensorDataset
+import torch.nn.functional as F
 
-# ---------------- Default CONFIG (override via CLI) ----------------
-CONFIG = {
-    "data": "features_base3_strict_cap.csv",
+
+# --------------------------- Config (no CLI) ---------------------------
+
+CFG = {
+    # datasets
+    "dataset_3c": "features_base3_strict_cap.csv",   # 3-class data (labels {0,1,2})
+    "dataset_surrogate": "features_extracted.csv",   # binary data (labels {0,1}) to train surrogate
     "label_col": "label",
-    "models_dir": "models_base3_mlp",
-    "results_dir": "results_base3_training",
 
+    # 3-class artifacts (we use scaler/features/split here; weights in subfolder)
+    "threeclass_models_root": "models_base3_mlp",                 # has _global + DL-MLP/model.pt
+    "threeclass_results_root": "results_base3_training",          # has DL-MLP/model_spec.json
+    "threeclass_name": "DL-MLP",
+
+    # detector
+    "detector": {
+        "root": "models",
+        "name": "Defense-LGBM",
+    },
+
+    # results (flat)
+    "results_root": "results_defence_base3",
+
+    # attack selection + budgets (in 3-class z-space)
+    "attacks": ["FGSM", "IFGSM", "PGD"],
+    "attack_classes": [0, 1],      # only craft for these labels; leave others (e.g., 2) unchanged
+
+    "fgsm_eps": 0.40,
+
+    "ifgsm_eps": 0.40,
+    "ifgsm_steps": 20,             # alpha = eps/steps
+
+    "pgd_eps": 0.60,
+    "pgd_alpha": 0.10,
+    "pgd_steps": 30,
+
+    # surrogate training (binary, for attack crafting)
+    "surrogate_sample_limit": 300_000,   # subsample for speed (if dataset is huge)
+    "surrogate_C": 1.0,                  # LogisticRegression(C=...) inverse regularization
+    "surrogate_max_iter": 500,
+
+    # batching
+    "eval_chunk": 200_000,    # detector scoring & sklearn/torch predict chunk size
     "seed": 42,
-    "train_ratio": 0.70,
-    "val_ratio":   0.10,
-    "test_ratio":  0.20,
 
-    # System / DataLoader (Py3.13-safe defaults)
-    "dl_workers": (0 if sys.version_info >= (3,13) else 4),
-    "pin_memory": True,
-
-    # Training (DL)
-    "epochs": 100,
-    "batch_gpu": 8192,
-    "batch_cpu": 8192,
-    "patience": 5,
-    "min_delta": 1e-4,
-    "lr": 3e-4,
-    "weight_decay": 1e-5,
-    "plateau_factor": 0.5,
-    "plateau_patience": 1,
-    "plateau_min_lr": 1e-5,
-
-    # MLP architecture
-    "hidden_dims": [1024, 1024, 512, 512, 256, 256, 256, 128],
-    "dropout": 0.2,
-    "activation": "relu",      # relu|gelu|silu
-    "use_batchnorm": True,
-    "use_residual": True,
+    # output options
+    "save_adv_csv": False,            # writes RAW adversarial rows (only crafted subset)
+    "dump_indices": False             # writes accepted index lists per OP
 }
 
-# ---------------- Utilities ----------------
-def ensure_dir(path: Path) -> Path:
-    path.mkdir(parents=True, exist_ok=True); return path
+# --------------------------- Small utils ---------------------------
 
-def save_text(text: str, path: Path):
-    path.write_text(text, encoding="utf-8")
+def ensure_dir(p: Path) -> Path:
+    p.mkdir(parents=True, exist_ok=True); return p
 
 def save_json(obj: dict, path: Path):
     path.write_text(json.dumps(obj, indent=2), encoding="utf-8")
 
-def now_utc() -> str:
+def now_utc_str() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 def seed_everything(seed: int):
-    random.seed(seed)
-    np.random.seed(seed)
-    torch.manual_seed(seed)
-    if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(seed)
+    random.seed(seed); np.random.seed(seed); torch.manual_seed(seed)
+    if torch.cuda.is_available(): torch.cuda.manual_seed_all(seed)
 
-def mem_gc():
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+def to_numeric_df(df: pd.DataFrame) -> pd.DataFrame:
+    return df.apply(pd.to_numeric, errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0)
 
-def parse_hidden(s: str):
-    if s is None: return None
-    s = s.strip()
-    if s == "": return None
-    parts = [p for chunk in s.replace(",", " ").split() for p in [chunk] if p]
-    return [int(x) for x in parts]
-
-# ---------------- Data / Diagnostics helpers ----------------
-def data_quality_report(df: pd.DataFrame, label_col: str):
-    num_rows = int(df.shape[0])
-    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-    non_numeric = [c for c in df.columns if c not in numeric_cols + [label_col]]
-    miss = df.isna().sum().to_dict()
-    infs = {c: int(np.isinf(df[c]).sum()) for c in numeric_cols}
-    dup_rows = int(df.duplicated().sum())
-    const_cols = [c for c in numeric_cols if df[c].nunique(dropna=False) <= 1]
-    near_const = [c for c in numeric_cols if df[c].value_counts(normalize=True, dropna=False).iloc[0] >= 0.99]
+def confusion_dict_with_acc(y_true, y_pred, labels):
+    cm = confusion_matrix(y_true, y_pred, labels=list(labels))
+    total = int(len(y_true))
+    acc_from_cm = float(np.trace(cm) / max(1, total))
     return {
-        "rows": num_rows,
-        "non_numeric_excluded": non_numeric,
-        "missing_counts": miss,
-        "infinite_counts": infs,
-        "duplicate_rows": dup_rows,
-        "constant_numeric_columns": const_cols,
-        "near_constant_numeric_columns_(>=99%_same_value)": near_const
+        "labels": list(map(int, labels)),
+        "matrix": cm.tolist(),
+        "total": total,
+        "accuracy_from_confusion": acc_from_cm
     }
 
-def ks_statistic(a: np.ndarray, b: np.ndarray) -> float:
-    a = np.asarray(a, dtype=float); b = np.asarray(b, dtype=float)
-    v = np.unique(np.concatenate([a, b]))
-    cdfa = np.searchsorted(np.sort(a), v, side="right") / a.size
-    cdfb = np.searchsorted(np.sort(b), v, side="right") / b.size
-    return float(np.max(np.abs(cdfa - cdfb)))
+# --------------------------- Load globals ---------------------------
 
-def psi(train_col: np.ndarray, test_col: np.ndarray, bins=10) -> float:
-    eps = 1e-8
-    qs = np.linspace(0, 1, bins+1)
-    cuts = np.unique(np.quantile(train_col, qs))
-    if cuts.size < 2: return 0.0
-    def frac(x):
-        idx = np.searchsorted(cuts, x, side="right") - 1
-        idx = np.clip(idx, 0, cuts.size-2)
-        counts = np.bincount(idx, minlength=cuts.size-1).astype(float)
-        return counts / max(1, x.size)
-    p = np.clip(frac(train_col), eps, None)
-    q = np.clip(frac(test_col),  eps, None)
-    return float(np.sum((q - p) * np.log(q / p)))
+def _load_feature_list(path: Path):
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        for k in ("feature_columns", "columns", "features"):
+            if k in raw:
+                v = raw[k]
+                return list(v) if isinstance(v, list) else list(v)
+        acc = []
+        for v in raw.values():
+            if isinstance(v, list):
+                acc.extend(v)
+        return list(acc)
+    return list(raw) if isinstance(raw, list) else []
 
-def drift_report(Xtr_raw, Xte_raw, feat_names, bins=10):
-    rows = []
-    for j, name in enumerate(feat_names):
-        col_tr = Xtr_raw[:, j]; col_te = Xte_raw[:, j]
-        rows.append({
-            "feature": name,
-            "ks": ks_statistic(col_tr, col_te),
-            "psi": psi(col_tr, col_te, bins=bins),
-            "train_mean": float(np.mean(col_tr)),
-            "test_mean": float(np.mean(col_te))
-        })
-    return pd.DataFrame(rows).sort_values(["psi", "ks"], ascending=False)
+def _pick_split_keys(obj: dict, train_keys=("train_idx","train","trainIndices","train_indices"),
+                     test_keys=("test_idx","test","testIndices","test_indices")):
+    tidx = next((obj[k] for k in train_keys if k in obj), None)
+    teidx = next((obj[k] for k in test_keys if k in obj), None)
+    return tidx, teidx
 
-# ---------------- Metrics (multiclass) ----------------
-def expected_calibration_error_binary(y_true_bin, y_prob, n_bins=15):
-    y_true = np.asarray(y_true_bin).astype(int)
-    y_prob = np.asarray(y_prob).clip(1e-7, 1-1e-7)
-    bins = np.linspace(0.0, 1.0, n_bins+1)
-    ece = 0.0; total = len(y_true)
-    for i in range(n_bins):
-        lo, hi = bins[i], bins[i+1]
-        mask = (y_prob >= lo) & ((y_prob < hi) if i < n_bins-1 else (y_prob <= hi))
-        if not np.any(mask): continue
-        acc = np.mean(y_true[mask])
-        conf = np.mean(y_prob[mask])
-        ece += (np.sum(mask)/total) * abs(acc - conf)
-    return float(ece)
+def load_global_schema_scaler(root: Path):
+    g = root / "_global"
+    scaler = joblib.load(g / "scaler.joblib")
+    feat_json = _load_feature_list(g / "feature_columns.json")
+    split_path = g / "split_indices.json"
+    split = None
+    if split_path.exists():
+        raw = json.loads(split_path.read_text(encoding="utf-8"))
+        tr, te = _pick_split_keys(raw)
+        split = {"train_idx": tr, "test_idx": te}
+    return scaler, list(feat_json), split
 
-def ece_multiclass_macro(y_true, prob_mat, n_bins=15, classes=(0,1,2)):
-    y_bin = label_binarize(y_true, classes=list(classes))
-    vals = []
-    for i, _ in enumerate(classes):
-        vals.append(expected_calibration_error_binary(y_bin[:, i], prob_mat[:, i], n_bins))
-    return float(np.mean(vals)) if vals else None
+# --------------------------- 3-class model reconstruction ---------------------------
 
-def brier_multiclass(y_true, prob_mat, classes=(0,1,2)):
-    y_bin = label_binarize(y_true, classes=list(classes))
-    return float(np.mean((prob_mat - y_bin)**2))
-
-def rich_metrics_multiclass(y_true, y_pred, prob_mat=None, classes=(0,1,2), ece_bins=15):
-    out = {
-        "samples": int(len(y_true)),
-        "accuracy": float(accuracy_score(y_true, y_pred)),
-        "precision_macro": float(precision_score(y_true, y_pred, average="macro", zero_division=0)),
-        "recall_macro": float(recall_score(y_true, y_pred, average="macro")),
-        "f1_macro": float(f1_score(y_true, y_pred, average="macro")),
-        "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
-        "mcc": float(matthews_corrcoef(y_true, y_pred)),
-        "kappa": float(cohen_kappa_score(y_true, y_pred)),
-    }
-    try:
-        out["auc_ovr"] = float(roc_auc_score(y_true, prob_mat, multi_class="ovr")) if prob_mat is not None else None
-        out["auc_ovo"] = float(roc_auc_score(y_true, prob_mat, multi_class="ovo")) if prob_mat is not None else None
-    except Exception:
-        out["auc_ovr"] = None; out["auc_ovo"] = None
-    if prob_mat is not None:
-        out["brier_mc"] = brier_multiclass(y_true, prob_mat, classes)
-        try:
-            out["log_loss_ce"] = float(log_loss(y_true, prob_mat, labels=list(classes)))
-        except Exception:
-            out["log_loss_ce"] = None
-        try:
-            out["ece_macro"] = ece_multiclass_macro(y_true, prob_mat, ece_bins, classes)
-        except Exception:
-            out["ece_macro"] = None
-    else:
-        out["brier_mc"] = None; out["log_loss_ce"] = None; out["ece_macro"] = None
-    return out
-
-def sweep_thresholds_ovr(y_true, proba, pos_class, thresholds=None):
-    """One-vs-rest sweep for a class; returns DataFrame + best thresholds."""
-    if thresholds is None: thresholds = np.linspace(0.01, 0.99, 99)
-    y_pos = (np.asarray(y_true) == pos_class).astype(int)
-    rows = []
-    for t in thresholds:
-        y_pred = (proba >= t).astype(int)
-        tn, fp, fn, tp = confusion_matrix(y_pos, y_pred, labels=[0,1]).ravel()
-        prec = precision_score(y_pos, y_pred, zero_division=0)
-        rec  = recall_score(y_pos, y_pred)
-        f1   = f1_score(y_pos, y_pred)
-        spec = tn / (tn + fp) if (tn + fp) else 0.0
-        bal  = balanced_accuracy_score(y_pos, y_pred)
-        j    = rec + spec - 1.0
-        rows.append({"threshold": float(t), "precision": float(prec), "recall": float(rec),
-                     "f1": float(f1), "specificity": float(spec),
-                     "balanced_accuracy": float(bal), "youden_j": float(j)})
-    df = pd.DataFrame(rows)
-    t_f1 = float(df.loc[df["f1"].idxmax(), "threshold"]) if len(df) else 0.5
-    t_j  = float(df.loc[df["youden_j"].idxmax(), "threshold"]) if len(df) else 0.5
-    return df, t_f1, t_j
-
-# ---------------- Model: Residual MLP (multiclass) ----------------
 class ResidualBlock(nn.Module):
     def __init__(self, in_dim, out_dim, p_drop=0.2, activation="relu", use_bn=True):
         super().__init__()
@@ -264,10 +170,8 @@ class ResidualBlock(nn.Module):
         self.bn1 = nn.BatchNorm1d(out_dim) if use_bn else nn.Identity()
         self.act1 = Act(inplace=True) if activation == "relu" else Act()
         self.drop1 = nn.Dropout(p_drop)
-
         self.fc2 = nn.Linear(out_dim, out_dim)
         self.bn2 = nn.BatchNorm1d(out_dim) if use_bn else nn.Identity()
-
         self.proj = nn.Identity() if in_dim == out_dim else nn.Linear(in_dim, out_dim)
         self.final_act = Act(inplace=True) if activation == "relu" else Act()
         self.drop_out = nn.Dropout(p_drop)
@@ -288,8 +192,7 @@ class MLPNetMulti(nn.Module):
         layers = []; prev = in_dim
         if use_residual:
             for h in hidden:
-                layers.append(ResidualBlock(prev, h, p_drop, activation, use_batchnorm))
-                prev = h
+                layers.append(ResidualBlock(prev, h, p_drop, activation, use_batchnorm)); prev = h
         else:
             for h in hidden:
                 layers += [nn.Linear(prev, h),
@@ -302,478 +205,500 @@ class MLPNetMulti(nn.Module):
     def forward(self, x):
         return self.head(self.backbone(x))
 
-# ---------------- Inference & FI ----------------
-@torch.no_grad()
-def infer_probs_mc(model, loader, device):
-    model.eval()
-    outs, labs = [], []
-    for xb, yb in loader:
-        xb = xb.to(device, non_blocking=True).float()
-        logits = model(xb)
-        probs = torch.softmax(logits, dim=-1).detach().cpu().numpy()
-        outs.append(probs); labs.append(yb.numpy())
-    return np.concatenate(outs), np.concatenate(labs)
+def load_threeclass_from_spec(models_root: Path, results_root: Path, name: str,
+                              feature_cols: list[str], device: torch.device):
+    """Rebuild the DL-MLP from model_spec.json and load state_dict from model.pt."""
+    spec_path = results_root / name.replace(" ", "_") / "model_spec.json"
+    if not spec_path.exists():
+        raise FileNotFoundError(f"[3C] Missing spec: {spec_path}")
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
 
-def permutation_importance_multiclass_ovr_auc(model, X_test_np, y_test, device, repeats=3):
-    """Permutation FI: drop in AUC_ovr averaged across classes."""
-    with torch.no_grad():
-        base_probs = []
-        bs = 65536
-        for i in range(0, len(X_test_np), bs):
-            xb = torch.from_numpy(X_test_np[i:i+bs]).to(device).float()
-            base_probs.append(torch.softmax(model(xb), dim=-1).detach().cpu().numpy())
-        base_probs = np.concatenate(base_probs)
-    try:
-        base_auc = roc_auc_score(y_test, base_probs, multi_class="ovr")
-    except Exception:
-        base_auc = np.nan
-
-    rng = np.random.default_rng(123)
-    F = X_test_np.shape[1]
-    importances = np.zeros(F, dtype=float)
-    for j in range(F):
-        drops = []
-        for _ in range(repeats):
-            Xp = X_test_np.copy()
-            rng.shuffle(Xp[:, j])
-            with torch.no_grad():
-                probs = []
-                for i in range(0, len(Xp), 65536):
-                    xb = torch.from_numpy(Xp[i:i+65536]).to(device).float()
-                    probs.append(torch.softmax(model(xb), dim=-1).detach().cpu().numpy())
-                probs = np.concatenate(probs)
-            try:
-                auc = roc_auc_score(y_test, probs, multi_class="ovr")
-            except Exception:
-                auc = np.nan
-            drops.append(base_auc - auc if (not np.isnan(base_auc) and not np.isnan(auc)) else 0.0)
-        importances[j] = float(np.mean(drops))
-    return importances
-
-def write_feature_importance(rdir: Path, feature_names, importances, title: str):
-    df_fi = pd.DataFrame({"feature": feature_names, "importance": importances}).sort_values("importance", ascending=False)
-    df_fi.to_csv(rdir / "feature_importance.csv", index=False)
-    top = min(40, len(df_fi))
-    fig_h = max(4.0, 0.32 * top)
-    fig, ax = plt.subplots(figsize=(8, fig_h))
-    ax.barh(df_fi["feature"].head(top)[::-1], df_fi["importance"].head(top)[::-1])
-    ax.set_title(title); ax.set_xlabel("Importance (perm ΔAUC_ovr)")
-    fig.tight_layout(); fig.savefig(rdir / "feature_importance.png", dpi=200); plt.close(fig)
-
-# ---------------- Plots & legacy ----------------
-def write_legacy_and_plots_multiclass(name, y_true, y_pred, prob_mat, rdir: Path, ece_bins: int):
-    # legacy metrics.json + classification_report.txt
-    acc = accuracy_score(y_true, y_pred)
-    prec = precision_score(y_true, y_pred, average="macro", zero_division=0)
-    rec = recall_score(y_true, y_pred, average="macro")
-    f1m = f1_score(y_true, y_pred, average="macro")
-    try: auc = roc_auc_score(y_true, prob_mat, multi_class="ovr")
-    except Exception: auc = None
-    legacy = {
-        "model": name,
-        "samples_evaluated": int(len(y_true)),
-        "accuracy": round(float(acc), 6),
-        "precision_macro": round(float(prec), 6),
-        "recall_macro": round(float(rec), 6),
-        "f1_macro": round(float(f1m), 6),
-        "auc_ovr": (round(float(auc), 6) if auc is not None else None),
-        "timestamp": now_utc(),
-    }
-    save_json(legacy, rdir / "metrics.json")
-    save_text(classification_report(y_true, y_pred, digits=4), rdir / "classification_report.txt")
-
-    # confusion JSON + PNG
-    cm = confusion_matrix(y_true, y_pred, labels=[0,1,2])
-    save_json({"labels":[0,1,2], "matrix": cm.tolist()}, rdir / "confusion_matrix.json")
-    fig, ax = plt.subplots(figsize=(6,5.5))
-    ConfusionMatrixDisplay.from_predictions(y_true, y_pred, labels=[0,1,2], ax=ax)
-    ax.set_title(f"Confusion Matrix: {name}"); fig.tight_layout()
-    fig.savefig(rdir / "confusion_matrix.png", dpi=200); plt.close(fig)
-
-    # ROC OvR (all classes one plot)
-    try:
-        y_bin = label_binarize(y_true, classes=[0,1,2])
-        fig, ax = plt.subplots(figsize=(7,5.5))
-        for i, cls in enumerate([0,1,2]):
-            RocCurveDisplay.from_predictions(y_bin[:, i], prob_mat[:, i], name=f"class {cls}", ax=ax)
-        ax.plot([0,1],[0,1], linestyle="--", linewidth=1)
-        ax.set_title(f"ROC (OvR): {name}"); fig.tight_layout()
-        fig.savefig(rdir / "roc_curve.png", dpi=200); plt.close(fig)
-    except Exception:
-        pass
-
-    # PR OvR
-    try:
-        y_bin = label_binarize(y_true, classes=[0,1,2])
-        fig, ax = plt.subplots(figsize=(7,5.5))
-        for i, cls in enumerate([0,1,2]):
-            PrecisionRecallDisplay.from_predictions(y_bin[:, i], prob_mat[:, i], name=f"class {cls}", ax=ax)
-        ax.set_title(f"Precision-Recall (OvR): {name}"); fig.tight_layout()
-        fig.savefig(rdir / "pr_curve.png", dpi=200); plt.close(fig)
-    except Exception:
-        pass
-
-    # Calibration (per-class on same axes)
-    try:
-        y_bin = label_binarize(y_true, classes=[0,1,2])
-        fig, ax = plt.subplots(figsize=(7,5.5))
-        ax.plot([0,1],[0,1], linestyle="--", linewidth=1)
-        from sklearn.calibration import CalibrationDisplay
-        for i, cls in enumerate([0,1,2]):
-            disp = CalibrationDisplay.from_predictions(y_bin[:, i], prob_mat[:, i], n_bins=15, ax=ax)
-            if hasattr(disp, "line_"): disp.line_.set_label(f"class {cls}")
-        ax.set_title(f"Calibration (OvR): {name}")
-        ax.set_xlabel("Mean Predicted Probability"); ax.set_ylabel("Fraction of Positives")
-        ax.legend()
-        fig.tight_layout(); fig.savefig(rdir / "calibration.png", dpi=200); plt.close(fig)
-        save_text(
-            f"Brier (multiclass): {brier_multiclass(y_true, prob_mat):.6f}\n"
-            f"ECE macro (bins=15): {ece_multiclass_macro(y_true, prob_mat, 15):.6f}\n"
-            f"LogLoss (CE): {log_loss(y_true, prob_mat, labels=[0,1,2]):.6f}\n",
-            rdir / "calibration_stats.txt"
-        )
-    except Exception:
-        pass
-
-# ---------------- Spec & params ----------------
-def model_num_params(model: nn.Module) -> int:
-    return sum(p.numel() for p in model.parameters() if p.requires_grad)
-
-def summarize_and_save_model_spec(name: str, model: nn.Module, cfg: dict, feature_cols, outdir: Path):
-    spec = {
-        "model": name,
-        "in_dim": len(feature_cols),
-        "hidden": list(cfg["hidden_dims"]),
-        "dropout": float(cfg["dropout"]),
-        "activation": cfg["activation"],
-        "use_batchnorm": bool(cfg["use_batchnorm"]),
-        "use_residual": bool(cfg["use_residual"]),
-        "optimizer": "adamw",
-        "lr": float(cfg["lr"]),
-        "weight_decay": float(cfg["weight_decay"]),
-        "scheduler": "plateau",
-        "scheduler_params": {
-            "factor": cfg["plateau_factor"],
-            "patience": cfg["plateau_patience"],
-            "min_lr": cfg["plateau_min_lr"],
-        },
-        "batch_size": int(cfg["batch_gpu"] if torch.cuda.is_available() else cfg["batch_cpu"]),
-        "epochs": int(cfg["epochs"]),
-        "random_state": int(cfg["seed"]),
-        "parameters": int(model_num_params(model)),
-        "timestamp": now_utc(),
-        "feature_columns": feature_cols,
-        "classes": [0,1,2],
-    }
-    save_json(spec, outdir / "model_spec.json")
-    print(f"[MODEL] {name} | params={spec['parameters']} | hidden={spec['hidden']} "
-          f"| residual={spec['use_residual']} | act={spec['activation']} | bn={spec['use_batchnorm']}")
-
-# ---------------- DataLoader (Py3.13-safe) ----------------
-def make_loader(X_np, y_np, batch_size: int, shuffle: bool, device, workers: int, pin_mem: bool):
-    Xc = np.ascontiguousarray(X_np, dtype=np.float32)
-    yc = np.ascontiguousarray(y_np, dtype=np.int64)
-    ds = TensorDataset(torch.from_numpy(Xc), torch.from_numpy(yc))
-    dl_kwargs = dict(
-        batch_size=int(batch_size),
-        shuffle=bool(shuffle),
-        num_workers=int(max(0, workers)),
-        pin_memory=bool(pin_mem and device.type == "cuda"),
-    )
-    if dl_kwargs["num_workers"] > 0:
-        dl_kwargs["persistent_workers"] = True
-    return DataLoader(ds, **dl_kwargs)
-
-# ---------------- Training ----------------
-def train_mlp(name, model, train_loader, val_loader, test_loader, device,
-              out_mdir: Path, out_rdir: Path, feature_names, cfg):
-    ensure_dir(out_mdir); ensure_dir(out_rdir)
-
-    # Class weights for CE
-    y_tr = train_loader.dataset.tensors[1].cpu().numpy()
-    classes = np.unique(y_tr)
-    cls_w = compute_class_weight("balanced", classes=classes, y=y_tr)
-    weight = torch.tensor(cls_w, dtype=torch.float32, device=device)
-
-    criterion = nn.CrossEntropyLoss(weight=weight)
-    opt = torch.optim.AdamW(model.parameters(), lr=float(cfg["lr"]), weight_decay=float(cfg["weight_decay"]))
-    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        opt, mode="max", factor=float(cfg["plateau_factor"]),
-        patience=int(cfg["plateau_patience"]), threshold=float(cfg["min_delta"]),
-        min_lr=float(cfg["plateau_min_lr"])
-    )
-    scaler = torch.cuda.amp.GradScaler(enabled=(device.type=="cuda"))
-
-    best_score, noimp, best_state = -np.inf, 0, None
-    for ep in range(1, int(cfg["epochs"])+1):
-        model.train()
-        epoch_loss = 0.0
-        for xb, yb in train_loader:
-            xb = xb.to(device, non_blocking=True).float()
-            yb = yb.to(device, non_blocking=True).long()
-            opt.zero_grad(set_to_none=True)
-            with torch.cuda.amp.autocast(enabled=(device.type=="cuda")):
-                logits = model(xb)
-                loss = criterion(logits, yb)
-            scaler.scale(loss).backward()
-            scaler.step(opt); scaler.update()
-            epoch_loss += loss.item() * xb.size(0)
-
-        # Validate on macro-F1
-        val_probs, val_y = infer_probs_mc(model, val_loader, device)
-        val_pred = val_probs.argmax(axis=1)
-        val_f1 = f1_score(val_y, val_pred, average="macro")
-        scheduler.step(val_f1)
-
-        improved = (val_f1 > best_score + float(cfg["min_delta"]))
-        print(f"[{name}] Epoch {ep:03d}/{cfg['epochs']}  "
-              f"train_loss={epoch_loss/len(train_loader.dataset):.6f}  val_f1={val_f1:.6f}  lr={opt.param_groups[0]['lr']:.3g}")
-        if improved:
-            best_score = val_f1; noimp = 0
-            best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-        else:
-            noimp += 1
-            if noimp >= int(cfg["patience"]):
-                print(f"[{name}] Early stopping at epoch {ep}. Best val macro-F1={best_score:.6f}")
-                break
-
-    if best_state is None:
-        best_state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-    torch.save(best_state, out_mdir / "model.pt")
-    model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
-    model.eval()
-
-    # Per-split probs/preds
-    tr_p, tr_y = infer_probs_mc(model, train_loader, device); tr_hat = tr_p.argmax(axis=1)
-    va_p, va_y = infer_probs_mc(model, val_loader,   device); va_hat = va_p.argmax(axis=1)
-    te_p, te_y = infer_probs_mc(model, test_loader,  device); te_hat = te_p.argmax(axis=1)
-
-    # Metrics JSONs
-    for split, y, yhat, p in [("train", tr_y, tr_hat, tr_p),
-                              ("val",   va_y, va_hat, va_p),
-                              ("test",  te_y, te_hat, te_p)]:
-        m = rich_metrics_multiclass(y, yhat, p, classes=(0,1,2), ece_bins=15)
-        save_json(m, out_rdir / f"metrics_{split}.json")
-
-    # Legacy + plots
-    write_legacy_and_plots_multiclass(name, te_y, te_hat, te_p, out_rdir, ece_bins=15)
-
-    # Threshold sweeps per class on VAL → apply to TEST
-    for c in (0,1,2):
-        sweep_df, t_f1, t_j = sweep_thresholds_ovr(va_y, va_p[:, c], pos_class=c)
-        sweep_df.to_csv(out_rdir / f"thresholds_val_class_{c}.csv", index=False)
-
-        y_bin = (te_y == c).astype(int)
-        yhat_opt = (te_p[:, c] >= t_f1).astype(int)
-        tn, fp, fn, tp = confusion_matrix(y_bin, yhat_opt, labels=[0,1]).ravel()
-        try:
-            auc = roc_auc_score(y_bin, te_p[:, c]); ap = average_precision_score(y_bin, te_p[:, c])
-        except Exception:
-            auc, ap = None, None
-        save_json({
-            "class": c,
-            "threshold_used": float(t_f1),
-            "precision": float(precision_score(y_bin, yhat_opt, zero_division=0)),
-            "recall": float(recall_score(y_bin, yhat_opt)),
-            "f1": float(f1_score(y_bin, yhat_opt)),
-            "specificity": float(tn / (tn + fp) if (tn + fp) else 0.0),
-            "balanced_accuracy": float(balanced_accuracy_score(y_bin, yhat_opt)),
-            "auc_roc_ovr": (float(auc) if auc is not None else None),
-            "ap_pr": (float(ap) if ap is not None else None),
-            "confusion": {"tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp)}
-        }, out_rdir / f"metrics_test_at_opt_threshold_class_{c}.json")
-
-    # Generalization gaps
-    mt = json.loads((out_rdir / "metrics_train.json").read_text())
-    mv = json.loads((out_rdir / "metrics_val.json").read_text())
-    mte= json.loads((out_rdir / "metrics_test.json").read_text())
-    gaps = {
-        "acc_gap_train_val": float(mt["accuracy"] - mv["accuracy"]),
-        "acc_gap_train_test": float(mt["accuracy"] - mte["accuracy"]),
-        "auc_ovr_gap_train_val": (float(mt["auc_ovr"] - mv["auc_ovr"]) if (mt["auc_ovr"] is not None and mv["auc_ovr"] is not None) else None),
-        "auc_ovr_gap_train_test": (float(mt["auc_ovr"] - mte["auc_ovr"]) if (mt["auc_ovr"] is not None and mte["auc_ovr"] is not None) else None),
-    }
-    save_json(gaps, out_rdir / "generalization_gap.json")
-
-    # Permutation FI for DL (ΔAUC_ovr)
-    try:
-        X_te_np = test_loader.dataset.tensors[0].numpy()
-        fi_vec = permutation_importance_multiclass_ovr_auc(model, X_te_np, te_y, device, repeats=3)
-        write_feature_importance(out_rdir, feature_names, fi_vec,
-                                 title=f"Feature Importances (perm ΔAUC_ovr): {name}")
-        fi_map = {fn: float(v) for fn, v in zip(feature_names, fi_vec)}
-    except Exception:
-        fi_vec = np.zeros(len(feature_names), dtype=float)
-        fi_map = {fn: 0.0 for fn in feature_names}
-    save_json({"feature_importance_perm_auc_ovr": fi_map}, out_rdir / "other_metrics.json")
-
-# ---------------- CLI ----------------
-def build_arg_parser():
-    p = argparse.ArgumentParser(description="MLP-only multiclass trainer with DL-style diagnostics.")
-    p.add_argument("--data", default=CONFIG["data"])
-    p.add_argument("--label-col", default=CONFIG["label_col"])
-    p.add_argument("--models-dir", default=CONFIG["models_dir"])
-    p.add_argument("--results-dir", default=CONFIG["results_dir"])
-
-    p.add_argument("--seed", type=int, default=CONFIG["seed"])
-    p.add_argument("--train-ratio", type=float, default=CONFIG["train_ratio"])
-    p.add_argument("--val-ratio", type=float, default=CONFIG["val_ratio"])
-    p.add_argument("--test-ratio", type=float, default=CONFIG["test_ratio"])
-
-    # Dataloader/system
-    p.add_argument("--dl-workers", type=int, default=CONFIG["dl_workers"])
-    p.add_argument("--no-pin-memory", action="store_true")
-
-    # Training
-    p.add_argument("--epochs", type=int, default=CONFIG["epochs"])
-    p.add_argument("--batch-gpu", type=int, default=CONFIG["batch_gpu"])
-    p.add_argument("--batch-cpu", type=int, default=CONFIG["batch_cpu"])
-    p.add_argument("--patience", type=int, default=CONFIG["patience"])
-    p.add_argument("--min-delta", type=float, default=CONFIG["min_delta"])
-    p.add_argument("--lr", type=float, default=CONFIG["lr"])
-    p.add_argument("--weight-decay", type=float, default=CONFIG["weight_decay"])
-    p.add_argument("--plateau-factor", type=float, default=CONFIG["plateau_factor"])
-    p.add_argument("--plateau-patience", type=int, default=CONFIG["plateau_patience"])
-    p.add_argument("--plateau-min-lr", type=float, default=CONFIG["plateau_min_lr"])
-
-    # MLP hyperparameters
-    p.add_argument("--hidden-dims", type=str, default=" ".join(map(str, CONFIG["hidden_dims"])),
-                   help='Hidden sizes, space or comma separated, e.g. "512 512 256 256 128"')
-    p.add_argument("--dropout", type=float, default=CONFIG["dropout"])
-    p.add_argument("--activation", type=str, choices=["relu","gelu","silu"], default=CONFIG["activation"])
-    p.add_argument("--no-batchnorm", dest="use_batchnorm", action="store_false")
-    p.set_defaults(use_batchnorm=CONFIG["use_batchnorm"])
-    p.add_argument("--no-residual", dest="use_residual", action="store_false")
-    p.set_defaults(use_residual=CONFIG["use_residual"])
-    return p
-
-def apply_args_to_config(cfg, args):
-    d = vars(args)
-    cfg.update(d)
-    cfg["pin_memory"] = (not d.get("no_pin_memory", False))
-    parsed = parse_hidden(d.get("hidden_dims", ""))
-    cfg["hidden_dims"] = parsed or cfg["hidden_dims"]
-    return cfg
-
-# ---------------- Main ----------------
-def main():
-    # CUDA hygiene
-    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-    if torch.cuda.is_available():
-        try:
-            torch.backends.cuda.matmul.allow_tf32 = True
-            torch.set_float32_matmul_precision("high")
-        except Exception:
-            pass
-
-    args = build_arg_parser().parse_args()
-    cfg = apply_args_to_config(CONFIG.copy(), args)
-
-    seed_everything(int(cfg["seed"]))
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[INFO] Device: {device}")
-
-    # Paths
-    data_csv = Path(cfg["data"]); assert data_csv.exists(), f"Data CSV not found: {data_csv}"
-    models_root = ensure_dir(Path(cfg["models_dir"]))
-    results_root = ensure_dir(Path(cfg["results_dir"]))
-    global_m = ensure_dir(models_root / "_global")
-    global_r = ensure_dir(results_root / "_global")
-
-    # ===== Load data =====
-    df = pd.read_csv(data_csv)
-    assert cfg["label_col"] in df.columns, f"Missing label column: {cfg['label_col']}"
-
-    # Numeric-only features
-    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-    assert cfg["label_col"] in numeric_cols, f"Label column '{cfg['label_col']}' must be numeric."
-    feature_cols = [c for c in numeric_cols if c != cfg["label_col"]]
-
-    y_all = df[cfg["label_col"]].to_numpy(dtype=np.int64)
-    uniq = set(np.unique(y_all).tolist())
-    assert uniq <= {0,1,2}, f"Expected labels in {{0,1,2}}, got: {sorted(uniq)}"
-    n_classes = 3
-
-    # ===== Shared split (then scale TRAIN only) =====
-    rs = int(cfg["seed"])
-    idx_all = np.arange(len(df))
-    idx_tr, idx_tmp, y_tr, y_tmp = train_test_split(
-        idx_all, y_all, test_size=(1.0 - cfg["train_ratio"]), random_state=rs, stratify=y_all
-    )
-    idx_val, idx_te, y_val, y_te = train_test_split(
-        idx_tmp, y_tmp,
-        test_size=(cfg["test_ratio"]/(cfg["val_ratio"]+cfg["test_ratio"])),
-        random_state=rs, stratify=y_tmp
-    )
-    save_json({"train_idx": idx_tr.tolist(), "val_idx": idx_val.tolist(), "test_idx": idx_te.tolist()},
-              global_m / "split_indices.json")
-
-    # Raw arrays for drift (pre-scale)
-    X_raw_all = df.loc[:, feature_cols].to_numpy(dtype=np.float32)
-    X_tr_raw, X_val_raw, X_te_raw = X_raw_all[idx_tr], X_raw_all[idx_val], X_raw_all[idx_te]
-
-    # Train-only scaler
-    scaler = StandardScaler().fit(X_tr_raw)
-    X_tr = scaler.transform(X_tr_raw); X_val = scaler.transform(X_val_raw); X_te = scaler.transform(X_te_raw)
-    joblib.dump(scaler, global_m / "scaler.joblib")
-    save_json({"feature_columns": feature_cols}, global_m / "feature_columns.json")
-    save_json({"shapes": {
-        "train": [int(X_tr.shape[0]), int(X_tr.shape[1])],
-        "val":   [int(X_val.shape[0]), int(X_val.shape[1])],
-        "test":  [int(X_te.shape[0]),  int(X_te.shape[1])] },
-        "timestamp": now_utc()}, global_m / "split_info.json")
-
-    # ===== Global diagnostics =====
-    save_json(data_quality_report(df[feature_cols + [cfg["label_col"]]], cfg["label_col"]), global_r / "data_quality.json")
-    ddf = drift_report(X_tr_raw, X_te_raw, np.array(feature_cols), bins=10)
-    ddf.to_csv(global_r / "drift_report.csv", index=False)
-    save_json({
-        "top_by_psi": ddf.head(20).to_dict(orient="records"),
-        "psi_guidance": "PSI <0.1 stable; 0.1–0.25 moderate; >0.25 major shift",
-        "ks_guidance":  "KS <0.1 small; 0.1–0.2 moderate; >0.2 large"
-    }, global_r / "drift_report.json")
-
-    iso = IsolationForest(n_estimators=200, random_state=rs, contamination=0.02).fit(X_tr)
-    def outlier_frac(Xp): return float(np.mean(iso.predict(Xp) == -1))
-    save_json({
-        "contamination_cfg": 0.02,
-        "train_flagged_fraction": outlier_frac(X_tr),
-        "val_flagged_fraction": outlier_frac(X_val),
-        "test_flagged_fraction": outlier_frac(X_te)
-    }, global_r / "outliers.json")
-
-    cls_w = compute_class_weight("balanced", classes=np.array([0,1,2]), y=y_tr)
-    save_json({"class_weights_(0,1,2)": [float(x) for x in cls_w]}, global_r / "class_weights.json")
-
-    # ===== DataLoaders =====
-    bs = int(cfg["batch_gpu"] if device.type == "cuda" else cfg["batch_cpu"])
-    workers = int(cfg["dl_workers"])
-    pin_mem = bool(cfg["pin_memory"])
-
-    tr_loader = make_loader(X_tr, y_tr, bs, True,  device, workers, pin_mem)
-    val_loader= make_loader(X_val, y_val, bs, False, device, workers, pin_mem)
-    te_loader = make_loader(X_te,  y_te,  bs, False, device, workers, pin_mem)
-
-    # ===== Build & persist model spec =====
-    name = "DL-MLP"
-    mdir = ensure_dir(models_root / name.replace(" ", "_"))
-    rdir = ensure_dir(results_root / name.replace(" ", "_"))
+    hidden = tuple(int(h) for h in spec.get("hidden", []))
+    activation = spec.get("activation", "relu")
+    dropout = float(spec.get("dropout", 0.2))
+    use_bn = bool(spec.get("use_batchnorm", True))
+    use_res = bool(spec.get("use_residual", True))
+    out_classes = int(len(spec.get("classes", [0,1,2])))
+    in_dim_spec = int(spec.get("in_dim", len(feature_cols)))
+    in_dim = len(feature_cols)
+    if in_dim_spec != in_dim:
+        print(f"[WARN] spec in_dim={in_dim_spec} but feature_cols={in_dim}; using feature_cols length.")
 
     model = MLPNetMulti(
-        in_dim=X_tr.shape[1], out_classes=n_classes,
-        hidden=tuple(cfg["hidden_dims"]), p_drop=float(cfg["dropout"]),
-        activation=cfg["activation"], use_batchnorm=bool(cfg["use_batchnorm"]),
-        use_residual=bool(cfg["use_residual"])
+        in_dim=in_dim, out_classes=out_classes,
+        hidden=hidden, p_drop=dropout, activation=activation,
+        use_batchnorm=use_bn, use_residual=use_res
     ).to(device)
 
-    summarize_and_save_model_spec(name, model, cfg, feature_cols, rdir)
+    pt_path = models_root / name.replace(" ", "_") / "model.pt"
+    if not pt_path.exists():
+        raise FileNotFoundError(f"[3C] Missing weights: {pt_path}")
 
-    # ===== Train & evaluate =====
-    train_mlp(name, model, tr_loader, val_loader, te_loader, device, mdir, rdir, feature_cols, cfg)
+    state = torch.load(str(pt_path), map_location=device)
+    if isinstance(state, dict) and all(isinstance(v, torch.Tensor) for v in state.values()):
+        model.load_state_dict(state, strict=True)
+        model.eval()
+        print(f"[3C] Loaded state_dict into DL-MLP from {pt_path}")
+        return model
+    elif hasattr(state, "eval"):
+        state.eval()
+        print(f"[3C] Loaded full torch nn.Module from {pt_path}")
+        return state.to(device)
+    else:
+        raise RuntimeError(f"[3C] Unsupported weights format at {pt_path}: {type(state)}")
 
-    print("\n[DONE] MLP trained with upgraded multiclass outputs.")
-    print(f"  Models : {models_root}")
-    print(f"  Results: {results_root}")
+# --------------------------- Inference helpers ---------------------------
+
+@torch.no_grad()
+def torch_predict_proba(model: nn.Module, X: np.ndarray, chunk=200_000, device="cpu"):
+    N = X.shape[0]; outs=[]
+    for i in range(0, N, chunk):
+        xb = torch.from_numpy(X[i:min(N, i+chunk)].astype(np.float32, copy=False)).to(device)
+        logits = model(xb)
+        probs = F.softmax(logits, dim=1).cpu().numpy().astype(np.float32, copy=False)
+        outs.append(probs)
+    return np.concatenate(outs, axis=0)
+
+@torch.no_grad()
+def torch_predict_classes(model: nn.Module, X: np.ndarray, chunk=200_000, device="cpu"):
+    P = torch_predict_proba(model, X, chunk=chunk, device=device)
+    return P.argmax(axis=1).astype(int)
+
+# --------------------------- Detector loader & scoring ---------------------------
+
+def load_detector(models_root: Path, name: str):
+    mdir = models_root / name
+    model = joblib.load(mdir / "model.joblib")
+    feat_json = json.loads((mdir / "feature_columns.json").read_text(encoding="utf-8"))
+    det_feats = feat_json.get("defense_feature_columns") or feat_json.get("feature_columns") or []
+    return model, list(det_feats)
+
+def detector_scores(est, X_raw: np.ndarray, chunk: int = 200_000):
+    """Return P(ADV) per sample. Uses predict_proba if available; else decision_function→sigmoid; else predict()."""
+    N = X_raw.shape[0]
+    out = np.empty((N,), dtype=np.float32)
+    has_proba = hasattr(est, "predict_proba")
+    has_dec = hasattr(est, "decision_function")
+    i = 0
+    while i < N:
+        j = min(N, i + chunk)
+        xb = X_raw[i:j]
+        if has_proba:
+            p = est.predict_proba(xb)
+            if isinstance(p, list): p = p[0]
+            p = np.asarray(p)
+            if p.ndim == 2 and p.shape[1] == 2:
+                out[i:j] = p[:, 1]
+            else:
+                out[i:j] = np.asarray(p).ravel()
+        elif has_dec:
+            z = np.asarray(est.decision_function(xb)).ravel()
+            out[i:j] = (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+        else:
+            out[i:j] = np.asarray(est.predict(xb)).astype(np.float32)
+        i = j
+    return out
+
+def youden_j_threshold(scores_nat: np.ndarray, scores_adv: np.ndarray):
+    # Positive=ADV; classify ADV if score >= tau
+    s = np.concatenate([scores_nat, scores_adv])
+    qs = np.unique(np.quantile(s, np.linspace(0.0, 1.0, 501)))
+    best_tau, best_j = 0.5, -1.0
+    for t in qs:
+        tp = (scores_adv >= t).mean()
+        fp = (scores_nat >= t).mean()
+        tn = 1.0 - fp
+        j = tp + tn - 1.0
+        if j > best_j:
+            best_j, best_tau = j, float(t)
+    return best_tau, float(best_j)
+
+def eer_threshold(scores_nat: np.ndarray, scores_adv: np.ndarray):
+    qs = np.unique(np.quantile(np.concatenate([scores_nat, scores_adv]), np.linspace(0.0, 1.0, 2001)))
+    best_tau, best_gap = 0.5, 1e9
+    for t in qs:
+        fpr = (scores_nat >= t).mean()
+        fnr = (scores_adv < t).mean()
+        gap = abs(fpr - fnr)
+        if gap < best_gap:
+            best_gap, best_tau = gap, float(t)
+    return best_tau, float(best_gap)
+
+def fpr_control_threshold(scores_nat: np.ndarray, fpr_target: float):
+    q = max(0.0, min(1.0, 1.0 - fpr_target))
+    return float(np.quantile(scores_nat, q))
+
+# --------------------------- Surrogate attack (linear) ---------------------------
+
+def train_linear_surrogate(Xz: np.ndarray, y: np.ndarray, *, C=1.0, max_iter=500, seed=42):
+    """Binary Logistic Regression on z-space. y in {0,1}."""
+    lr = LogisticRegression(
+        C=float(C), max_iter=int(max_iter), random_state=int(seed),
+        solver="lbfgs", multi_class="auto"
+    )
+    lr.fit(Xz, y.astype(int))
+    return lr
+
+def linear_params(est):
+    if hasattr(est, "coef_") and hasattr(est, "intercept_"):
+        w = np.array(est.coef_, dtype=np.float32).reshape(1, -1)
+        b = np.array(getattr(est, "intercept_", np.zeros(w.shape[1], dtype=np.float32)), dtype=np.float32).reshape(-1)
+        w = (w[0] if w.shape[0] == 1 else np.mean(w, axis=0)).astype(np.float32, copy=False)
+        b = np.float32(b[0] if b.size else 0.0)
+        return w, b
+    raise RuntimeError("Linear parameters not found for surrogate.")
+
+def attack_linear_fgsm_pgd(estimator, Xz, y, *, steps, eps, alpha, z_min, z_max, batch=200_000):
+    """
+    White-box FGSM/IFGSM/PGD against a linear logistic surrogate in z-space.
+    - steps=1, alpha=eps → FGSM
+    - steps>1 → iterative PGD with step alpha
+    """
+    w, b = linear_params(estimator)
+    sign_w = np.sign(w).astype(np.float32)
+    X_adv = Xz.copy().astype(np.float32, copy=False)
+    X0 = Xz.astype(np.float32, copy=False)
+    y = y.astype(np.float32, copy=False)
+    N = Xz.shape[0]; steps = max(1, int(steps))
+    eps = np.float32(eps); alpha = np.float32(alpha)
+    s = 0; bs = int(batch)
+    while s < N:
+        e = min(N, s + bs)
+        Xa = X_adv[s:e]; Xb = X0[s:e]; yb = y[s:e]
+        for _ in range(steps):
+            z = Xa @ w + b
+            p = 1.0 / (1.0 + np.exp(-z))
+            residual = p - yb
+            step = (np.sign(residual)[:, None] * sign_w[None, :]).astype(np.float32)
+            Xa = Xa + alpha * step
+            Xa = np.clip(Xa, Xb - eps, Xb + eps)
+            Xa = np.minimum(np.maximum(Xa, z_min), z_max)
+        X_adv[s:e] = Xa; s = e
+    return X_adv
+
+# --------------------------- Orchestration ---------------------------
+
+def main():
+    seed_everything(int(CFG["seed"]))
+    device = torch.device("cpu")  # keep CPU for portability; change to "cuda" if desired
+
+    results_root = ensure_dir(Path(CFG["results_root"]))
+    out_wo = ensure_dir(results_root / "without_detector")
+    out_wd = ensure_dir(results_root / "with_detector")
+
+    # ---- Load 3-class globals & model
+    models_root = Path(CFG["threeclass_models_root"])
+    results_train_root = Path(CFG["threeclass_results_root"])
+    model_name = CFG["threeclass_name"]
+
+    scaler3, feat3, split = load_global_schema_scaler(models_root)
+    clf3 = load_threeclass_from_spec(models_root, results_train_root, model_name, feat3, device=device)
+
+    # ---- Load 3-class dataset (RAW → z)
+    df3 = pd.read_csv(CFG["dataset_3c"])
+    assert CFG["label_col"] in df3.columns, f"Missing label column '{CFG['label_col']}' in 3-class dataset."
+    for c in feat3:
+        if c not in df3.columns:
+            raise ValueError(f"Feature '{c}' missing in 3-class dataset.")
+    X3_raw = to_numeric_df(df3[feat3]).to_numpy(np.float32)
+    y3_all = pd.to_numeric(df3[CFG["label_col"]], errors="coerce").fillna(0).astype(int).to_numpy()
+    X3_z = scaler3.transform(X3_raw).astype(np.float32, copy=False)
+
+    # ---- Train/test split (from file or 80/20 stratified as fallback)
+    if split and split.get("train_idx") is not None and split.get("test_idx") is not None:
+        idx_train = np.array(split["train_idx"], dtype=np.int64)
+        idx_test  = np.array(split["test_idx"], dtype=np.int64)
+    else:
+        idx_all = np.arange(X3_z.shape[0])
+        idx_train, idx_test = train_test_split(idx_all, test_size=0.2, random_state=CFG["seed"],
+                                               shuffle=True, stratify=y3_all)
+
+    # bounds in z-space from train
+    z_min = X3_z[idx_train].min(axis=0).astype(np.float32)
+    z_max = X3_z[idx_train].max(axis=0).astype(np.float32)
+
+    # test slice
+    Xz_te = X3_z[idx_test]
+    Xraw_te = X3_raw[idx_test]
+    y_te = y3_all[idx_test]
+
+    # ---- Detector (RAW features)
+    det_model, det_feats = load_detector(Path(CFG["detector"]["root"]), CFG["detector"]["name"])
+    det_df_te = pd.DataFrame(Xraw_te, columns=feat3)
+    D_nat = np.stack([
+        (pd.to_numeric(det_df_te[c], errors="coerce").fillna(0.0).astype(np.float32).to_numpy()
+         if c in det_df_te.columns else np.zeros(len(det_df_te), np.float32))
+        for c in det_feats
+    ], axis=1).astype(np.float32)
+
+    # ---- Surrogate (binary, aligned to 3-class z-space)
+    df_s = pd.read_csv(CFG["dataset_surrogate"])
+    assert CFG["label_col"] in df_s.columns, f"Missing label column '{CFG['label_col']}' in surrogate dataset."
+    S_raw = pd.DataFrame(index=df_s.index)
+    for c in feat3:
+        S_raw[c] = pd.to_numeric(df_s[c], errors="coerce").fillna(0.0).astype(np.float32) if c in df_s.columns else 0.0
+    y_surr = pd.to_numeric(df_s[CFG["label_col"]], errors="coerce").fillna(0).astype(int).to_numpy()
+    nat_mask_s = np.isin(y_surr, [0,1])
+    S_raw = S_raw.loc[nat_mask_s]
+    y_surr = y_surr[nat_mask_s]
+    S_z = scaler3.transform(S_raw.to_numpy(np.float32)).astype(np.float32, copy=False)
+    if CFG["surrogate_sample_limit"] and S_z.shape[0] > CFG["surrogate_sample_limit"]:
+        rng = np.random.default_rng(CFG["seed"])
+        pick = rng.choice(S_z.shape[0], size=int(CFG["surrogate_sample_limit"]), replace=False)
+        S_z = S_z[pick]; y_surr = y_surr[pick]
+    surrogate = train_linear_surrogate(S_z, y_surr, C=CFG["surrogate_C"],
+                                       max_iter=CFG["surrogate_max_iter"], seed=CFG["seed"])
+
+    # ---- Clean baseline
+    try:
+        P3_te = torch_predict_proba(clf3, Xz_te, chunk=CFG["eval_chunk"], device=device)
+        yhat_clean = P3_te.argmax(axis=1)
+    except Exception:
+        yhat_clean = torch_predict_classes(clf3, Xz_te, chunk=CFG["eval_chunk"], device=device)
+
+    def metrics_mc(y_true, y_pred):
+        return {
+            "samples": int(len(y_true)),
+            "accuracy": float(accuracy_score(y_true, y_pred)),
+            "precision_macro": float(precision_score(y_true, y_pred, average="macro", zero_division=0)),
+            "recall_macro": float(recall_score(y_true, y_pred, average="macro", zero_division=0)),
+            "f1_macro": float(f1_score(y_true, y_pred, average="macro", zero_division=0)),
+            "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+        }
+
+    clean_metrics = metrics_mc(y_te, yhat_clean)
+    clean_cm = confusion_dict_with_acc(y_te, yhat_clean, labels=[0,1,2])
+
+    # NAT indices (0/1) within test for detector/attack pairing
+    nat_mask_te = np.isin(y_te, CFG["attack_classes"])
+    idx_nat = np.nonzero(nat_mask_te)[0]
+
+    # ---------------------- Per-attack loop ----------------------
+    for atk in [a.strip().upper() for a in CFG["attacks"]]:
+        Xz_adv_full = Xz_te.copy()
+        if idx_nat.size:
+            Xz_nat = Xz_te[idx_nat]
+            y_nat = y_te[idx_nat].astype(int)
+
+            if atk == "FGSM":
+                steps = 1; eps = float(CFG["fgsm_eps"]); alpha = eps
+            elif atk == "IFGSM":
+                steps = int(CFG["ifgsm_steps"]); eps = float(CFG["ifgsm_eps"]); alpha = eps / max(1, steps)
+            elif atk == "PGD":
+                steps = int(CFG["pgd_steps"]); eps = float(CFG["pgd_eps"]); alpha = float(CFG["pgd_alpha"])
+            else:
+                print(f"[SKIP] Unknown attack: {atk}"); continue
+
+            Xz_nat_adv = attack_linear_fgsm_pgd(
+                surrogate, Xz_nat, (y_nat==1).astype(np.float32),
+                steps=steps, eps=eps, alpha=alpha,
+                z_min=z_min, z_max=z_max, batch=CFG["eval_chunk"]
+            )
+            Xz_adv_full[idx_nat] = Xz_nat_adv
+
+        # ---- WITHOUT detector
+        try:
+            P3_adv = torch_predict_proba(clf3, Xz_adv_full, chunk=CFG["eval_chunk"], device=device)
+            yhat_adv_full = P3_adv.argmax(axis=1)
+        except Exception:
+            yhat_adv_full = torch_predict_classes(clf3, Xz_adv_full, chunk=CFG["eval_chunk"], device=device)
+
+        adv_metrics_full = metrics_mc(y_te, yhat_adv_full)
+        adv_cm_full = confusion_dict_with_acc(y_te, yhat_adv_full, labels=[0,1,2])
+
+        out_wo_path = out_wo / f"{atk}.json"
+        save_json({
+            "timestamp": now_utc_str(),
+            "attack": atk,
+            "attack_classes": list(map(int, CFG["attack_classes"])),
+            "attack_params": (
+                {"eps": float(CFG["fgsm_eps"]), "steps": 1, "alpha": float(CFG["fgsm_eps"])} if atk=="FGSM" else
+                {"eps": float(CFG["ifgsm_eps"]), "steps": int(CFG["ifgsm_steps"]), "alpha": float(CFG["ifgsm_eps"]/max(1,CFG['ifgsm_steps']))} if atk=="IFGSM" else
+                {"eps": float(CFG["pgd_eps"]), "steps": int(CFG["pgd_steps"]), "alpha": float(CFG["pgd_alpha"])}
+            ),
+            "rows_test": int(len(y_te)),
+            "threeclass_model": {
+                "root": CFG["threeclass_models_root"],
+                "results": CFG["threeclass_results_root"],
+                "name": CFG["threeclass_name"],
+                "format": "torch_state_dict+spec"
+            },
+            "clean_baseline": {"metrics": clean_metrics, "confusion": clean_cm},
+            "attacked": {"metrics": adv_metrics_full, "confusion": adv_cm_full},
+            "notes": "Attacks crafted in 3-class z-space using a linear surrogate trained on features_extracted.csv; only labels in attack_classes were perturbed."
+        }, out_wo_path)
+
+        # Optional dump of crafted NAT subset
+        if CFG["save_adv_csv"] and idx_nat.size:
+            Xraw_nat_adv = scaler3.inverse_transform(Xz_adv_full[idx_nat]).astype(np.float32, copy=False)
+            df_out = pd.DataFrame(Xraw_nat_adv, columns=feat3)
+            df_out["true_label"] = y_te[idx_nat].astype(int)
+            df_out["pred_clean"] = yhat_clean[idx_nat].astype(int)
+            df_out["pred_adv"] = yhat_adv_full[idx_nat].astype(int)
+            df_out["local_test_index"] = idx_nat.astype(int)
+            df_out.to_csv(out_wo / f"{atk}_adv_samples.csv", index=False)
+
+        # ---- WITH detector
+        if idx_nat.size:
+            D_nat_clean = D_nat[idx_nat]
+            Xraw_adv_nat = scaler3.inverse_transform(Xz_adv_full[idx_nat]).astype(np.float32, copy=False)
+            det_df_adv = pd.DataFrame(Xraw_adv_nat, columns=feat3)
+            D_adv = np.stack([
+                (pd.to_numeric(det_df_adv[c], errors="coerce").fillna(0.0).astype(np.float32).to_numpy()
+                 if c in det_df_adv.columns else np.zeros(len(det_df_adv), np.float32))
+                for c in det_feats
+            ], axis=1).astype(np.float32)
+
+            scores_nat = detector_scores(det_model, D_nat_clean, chunk=CFG["eval_chunk"])
+            scores_adv = detector_scores(det_model, D_adv,       chunk=CFG["eval_chunk"])
+
+            tau_maxJ, J = youden_j_threshold(scores_nat, scores_adv)
+            tau_eer, gap = eer_threshold(scores_nat, scores_adv)
+            tau_fpr01 = fpr_control_threshold(scores_nat, 0.01)
+            tau_fpr05 = fpr_control_threshold(scores_nat, 0.05)
+
+            ops = {
+                "maxJ":   {"tau": tau_maxJ, "J": J},
+                "EER":    {"tau": tau_eer,  "gap": gap},
+                "FPR@1%": {"tau": tau_fpr01},
+                "FPR@5%": {"tau": tau_fpr05},
+            }
+
+            op_results = {}
+            for op_name, meta in ops.items():
+                tau = float(meta["tau"])
+                acc_nat_mask = (scores_nat < tau)
+                acc_adv_mask = (scores_adv < tau)  # detector FN on adversarial
+
+                pct_acc_adv = float(acc_adv_mask.mean())
+                pct_rej_nat = float((~acc_nat_mask).mean())
+                cov_nat = float(acc_nat_mask.mean())
+                cov_adv = float(acc_adv_mask.mean())
+
+                nat_idx_local = np.nonzero(acc_nat_mask)[0]
+                adv_idx_local = np.nonzero(acc_adv_mask)[0]
+
+                # NAT accepted → clean z
+                if nat_idx_local.size:
+                    Xz_nat_acc = Xz_te[idx_nat][nat_idx_local]
+                    y_nat_acc  = y_te[idx_nat][nat_idx_local]
+                    try:
+                        P_nat_acc = torch_predict_proba(clf3, Xz_nat_acc, chunk=CFG["eval_chunk"], device=device)
+                        yhat_nat_acc = P_nat_acc.argmax(axis=1)
+                    except Exception:
+                        yhat_nat_acc = torch_predict_classes(clf3, Xz_nat_acc, chunk=CFG["eval_chunk"], device=device)
+                    acc_nat_acc = float((yhat_nat_acc == y_nat_acc).mean())
+                    cm_nat_acc = confusion_dict_with_acc(y_nat_acc, yhat_nat_acc, labels=[0,1])
+                else:
+                    acc_nat_acc, cm_nat_acc = None, None
+
+                # ADV accepted → attacked z
+                if adv_idx_local.size:
+                    Xz_adv_acc = Xz_adv_full[idx_nat][adv_idx_local]
+                    y_adv_acc  = y_te[idx_nat][adv_idx_local]
+                    try:
+                        P_adv_acc = torch_predict_proba(clf3, Xz_adv_acc, chunk=CFG["eval_chunk"], device=device)
+                        yhat_adv_acc = P_adv_acc.argmax(axis=1)
+                    except Exception:
+                        yhat_adv_acc = torch_predict_classes(clf3, Xz_adv_acc, chunk=CFG["eval_chunk"], device=device)
+                    acc_adv_acc = float((yhat_adv_acc == y_adv_acc).mean())
+                    cm_adv_acc = confusion_dict_with_acc(y_adv_acc, yhat_adv_acc, labels=[0,1,2])
+                    adv_pred_nat_rate = float(np.isin(yhat_adv_acc, [0,1]).mean())
+                else:
+                    acc_adv_acc, cm_adv_acc, adv_pred_nat_rate = None, None, None
+
+                # Combined accepted acc
+                if nat_idx_local.size or adv_idx_local.size:
+                    ys, yhs = [], []
+                    if nat_idx_local.size:
+                        ys.append(y_te[idx_nat][nat_idx_local]); yhs.append(yhat_nat_acc)
+                    if adv_idx_local.size:
+                        ys.append(y_te[idx_nat][adv_idx_local]); yhs.append(yhat_adv_acc)
+                    y_comb = np.concatenate(ys) if ys else np.array([], int)
+                    yhat_comb = np.concatenate(yhs) if yhs else np.array([], int)
+                    acc_comb = float((yhat_comb == y_comb).mean()) if y_comb.size else None
+                else:
+                    acc_comb = None
+
+                # Optional: dump accepted local indices
+                if CFG["dump_indices"]:
+                    dump = {
+                        "accepted_nat_indices_local": nat_idx_local.tolist(),
+                        "accepted_adv_indices_local": adv_idx_local.tolist()
+                    }
+                    dump_path = out_wd / f"accepted_indices__{atk}__{op_name}.json"
+                    save_json(dump, dump_path)
+
+                op_results[op_name] = {
+                    "tau": tau,
+                    "op_meta": {k:v for k,v in meta.items() if k != "tau"},
+                    "detector": {
+                        "pct_accepted_adv": pct_acc_adv,
+                        "pct_rejected_natural": pct_rej_nat,
+                        "coverage_natural": cov_nat,
+                        "coverage_adv": cov_adv,
+                        "counts": {
+                            "nat_total": int(idx_nat.size),
+                            "adv_total": int(idx_nat.size),
+                            "nat_accepted": int(nat_idx_local.size),
+                            "adv_accepted": int(adv_idx_local.size)
+                        }
+                    },
+                    "downstream": {
+                        "accepted_nat_accuracy": acc_nat_acc,
+                        "accepted_adv_accuracy": acc_adv_acc,
+                        "accepted_combined_accuracy": acc_comb,
+                        "accepted_nat_confusion": cm_nat_acc,
+                        "accepted_adv_confusion": cm_adv_acc,
+                        "adv_pred_as_nat_rate_on_accepted": adv_pred_nat_rate
+                    }
+                }
+
+            out_wd_path = out_wd / f"{atk}.json"
+            save_json({
+                "timestamp": now_utc_str(),
+                "attack": atk,
+                "attack_classes": list(map(int, CFG["attack_classes"])),
+                "attack_params": (
+                    {"eps": float(CFG["fgsm_eps"]), "steps": 1, "alpha": float(CFG["fgsm_eps"])} if atk=="FGSM" else
+                    {"eps": float(CFG["ifgsm_eps"]), "steps": int(CFG["ifgsm_steps"]), "alpha": float(CFG["ifgsm_eps"]/max(1,CFG['ifgsm_steps']))} if atk=="IFGSM" else
+                    {"eps": float(CFG["pgd_eps"]), "steps": int(CFG["pgd_steps"]), "alpha": float(CFG["pgd_alpha"])}
+                ),
+                "rows_test": int(len(y_te)),
+                "nat_rows_for_detector": int(idx_nat.size),
+                "threeclass_model": {
+                    "root": CFG["threeclass_models_root"],
+                    "results": CFG["threeclass_results_root"],
+                    "name": CFG["threeclass_name"],
+                    "format": "torch_state_dict+spec"
+                },
+                "thresholds": {
+                    "maxJ": {"tau": float(tau_maxJ), "J": float(J)},
+                    "EER":  {"tau": float(tau_eer),  "gap": float(gap)},
+                    "FPR@1%": {"tau": float(tau_fpr01)},
+                    "FPR@5%": {"tau": float(tau_fpr05)}
+                },
+                "ops": op_results,
+                "clean_baseline": {"metrics": clean_metrics, "confusion": clean_cm},
+                "attacked_fulltest": {"metrics": adv_metrics_full, "confusion": adv_cm_full},
+                "notes": "Detector score=P(ADV). Accept if score < tau. NAT/ADV are paired on the same rows."
+            }, out_wd_path)
+
+        else:
+            save_json({
+                "timestamp": now_utc_str(),
+                "attack": atk,
+                "note": "No NAT rows (labels in attack_classes) present in test split; skipped detector stage.",
+                "rows_test": int(len(y_te)),
+                "threeclass_model": {
+                    "root": CFG["threeclass_models_root"],
+                    "results": CFG["threeclass_results_root"],
+                    "name": CFG["threeclass_name"],
+                    "format": "torch_state_dict+spec"
+                }
+            }, out_wd / f"{atk}.json")
+
+    print("[DONE] Wrote results to", results_root)
 
 if __name__ == "__main__":
     main()

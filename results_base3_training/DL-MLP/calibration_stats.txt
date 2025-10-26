@@ -1,3 +1,0 @@
-Brier (multiclass): 0.049198
-ECE macro (bins=15): 0.004799
-LogLoss (CE): 0.275875

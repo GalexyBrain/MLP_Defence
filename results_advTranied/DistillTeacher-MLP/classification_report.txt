@@ -1,0 +1,18 @@
+Samples (evaluated):	400001
+Accuracy:		0.894535
+Precision:		0.899541
+Recall:			0.888270
+F1-Score:		0.893870
+AUC-ROC Score:		0.952689
+==========================================
+
+Detailed Classification Report
+------------------------------
+              precision    recall  f1-score   support
+
+           0     0.8897    0.9008    0.8952    200001
+           1     0.8995    0.8883    0.8939    200000
+
+    accuracy                         0.8945    400001
+   macro avg     0.8946    0.8945    0.8945    400001
+weighted avg     0.8946    0.8945    0.8945    400001

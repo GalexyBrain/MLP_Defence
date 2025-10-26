@@ -1,0 +1,34 @@
+{
+  "model": "DL-MLP",
+  "timestamp": "2025-10-24T15:20:16.851773+00:00",
+  "splits": {
+    "train": {
+      "samples": 2099999,
+      "accuracy": 0.9122194820092772,
+      "precision_macro": 0.9179749829338433,
+      "recall_macro": 0.9122194609706584,
+      "f1_macro": 0.9128397888418278,
+      "balanced_accuracy": 0.9122194609706584,
+      "auc_ovr": 0.967438156222924
+    },
+    "val": {
+      "samples": 300000,
+      "accuracy": 0.9117733333333333,
+      "precision_macro": 0.9175784765166352,
+      "recall_macro": 0.9117733333333334,
+      "f1_macro": 0.9123913677254124,
+      "balanced_accuracy": 0.9117733333333334,
+      "auc_ovr": 0.96716036855
+    },
+    "test": {
+      "samples": 600001,
+      "accuracy": 0.9118834801941996,
+      "precision_macro": 0.9176644067519476,
+      "recall_macro": 0.9118835532072339,
+      "f1_macro": 0.9125177690098326,
+      "balanced_accuracy": 0.9118835532072339,
+      "auc_ovr": 0.9673069767318009
+    }
+  },
+  "notes": "Kept metrics: samples, accuracy, precision_macro, recall_macro, f1_macro, balanced_accuracy, auc_ovr (OvR). Test-only plots saved separately."
+}

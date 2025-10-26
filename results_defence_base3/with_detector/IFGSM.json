@@ -1,0 +1,170 @@
+{
+  "timestamp": "2025-10-26T06:51:04.718393+00:00",
+  "attack": "IFGSM",
+  "attack_params": {
+    "eps": 0.4,
+    "steps": 20,
+    "alpha": 0.02
+  },
+  "rows_test": 400000,
+  "threeclass_model": {
+    "root": "models_base3_mlp",
+    "results": "results_base3_training",
+    "name": "DL-MLP",
+    "format": "torch_state_dict+spec"
+  },
+  "clean_baseline": {
+    "nat_metrics": {
+      "samples": 400000,
+      "accuracy": 0.9338725,
+      "precision_macro": 0.9338959720473512,
+      "recall_macro": 0.9338725,
+      "f1_macro": 0.9338716056791818,
+      "balanced_accuracy": 0.9338725,
+      "false_ADV_rate_on_clean": 0.0
+    },
+    "nat_confusion_full": {
+      "labels": [
+        0,
+        1,
+        2
+      ],
+      "matrix": [
+        [
+          186039,
+          13961,
+          0
+        ],
+        [
+          12490,
+          187510,
+          0
+        ],
+        [
+          0,
+          0,
+          0
+        ]
+      ],
+      "total": 400000,
+      "accuracy_from_confusion": 0.9338725
+    }
+  },
+  "adversarial_eval": {
+    "adv_detection_rate_by_model_class2": 0.95359,
+    "adv_detection_rate_by_true_label": {
+      "true0": 0.999875,
+      "true1": 0.907305
+    },
+    "adv_pred_as_nat_rate": 0.04641,
+    "adv_confusion_full": {
+      "labels": [
+        0,
+        1,
+        2
+      ],
+      "matrix": [
+        [
+          0,
+          25,
+          199975
+        ],
+        [
+          0,
+          18539,
+          181461
+        ],
+        [
+          0,
+          0,
+          0
+        ]
+      ],
+      "total": 400000,
+      "accuracy_from_confusion": 0.0463475
+    }
+  },
+  "thresholds": {
+    "maxJ": {
+      "tau": 0.9999992847442627,
+      "J": 0.8857075000000001
+    },
+    "EER": {
+      "tau": 0.9999989867210388,
+      "gap": 0.0017775000000000013
+    },
+    "FPR@1%": {
+      "tau": 0.9999997615814209
+    },
+    "FPR@5%": {
+      "tau": 0.9999991655349731
+    }
+  },
+  "ops": {
+    "maxJ": {
+      "tau": 0.9999992847442627,
+      "detector": {
+        "fpr_on_clean": 0.04259,
+        "tpr_on_adv": 0.9282975
+      },
+      "threeclass_model": {
+        "adv_detection_rate_by_model_class2": 0.95359,
+        "false_ADV_rate_on_clean": 0.0
+      },
+      "combined_union": {
+        "fpr_on_clean": 0.04259,
+        "tpr_on_adv": 0.9537025
+      },
+      "model_catch_rate_on_detector_accepted_adv": 0.35431121648478087
+    },
+    "EER": {
+      "tau": 0.9999989867210388,
+      "detector": {
+        "fpr_on_clean": 0.0613975,
+        "tpr_on_adv": 0.94038
+      },
+      "threeclass_model": {
+        "adv_detection_rate_by_model_class2": 0.95359,
+        "false_ADV_rate_on_clean": 0.0
+      },
+      "combined_union": {
+        "fpr_on_clean": 0.0613975,
+        "tpr_on_adv": 0.9537075
+      },
+      "model_catch_rate_on_detector_accepted_adv": 0.22354075813485408
+    },
+    "FPR@1%": {
+      "tau": 0.9999997615814209,
+      "detector": {
+        "fpr_on_clean": 0.011625,
+        "tpr_on_adv": 0.853015
+      },
+      "threeclass_model": {
+        "adv_detection_rate_by_model_class2": 0.95359,
+        "false_ADV_rate_on_clean": 0.0
+      },
+      "combined_union": {
+        "fpr_on_clean": 0.011625,
+        "tpr_on_adv": 0.9536875
+      },
+      "model_catch_rate_on_detector_accepted_adv": 0.6849168282477804
+    },
+    "FPR@5%": {
+      "tau": 0.9999991655349731,
+      "detector": {
+        "fpr_on_clean": 0.0501175,
+        "tpr_on_adv": 0.9341
+      },
+      "threeclass_model": {
+        "adv_detection_rate_by_model_class2": 0.95359,
+        "false_ADV_rate_on_clean": 0.0
+      },
+      "combined_union": {
+        "fpr_on_clean": 0.0501175,
+        "tpr_on_adv": 0.953705
+      },
+      "model_catch_rate_on_detector_accepted_adv": 0.2974962063732929
+    }
+  },
+  "notes": "Detector score=P(ADV). Combined=detector OR (model predicts class 2)."
+}

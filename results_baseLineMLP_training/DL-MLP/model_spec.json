@@ -39,7 +39,7 @@
   "epochs": 100,
   "random_state": 42,
   "parameters": 25103105,
-  "timestamp": "2025-10-12T17:08:16.081184+00:00",
+  "timestamp": "2025-10-25T11:24:18.588732+00:00",
   "feature_columns": [
     "url_length",
     "digit_count",

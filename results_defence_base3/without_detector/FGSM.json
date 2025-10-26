@@ -1,0 +1,88 @@
+{
+  "timestamp": "2025-10-26T06:46:45.945529+00:00",
+  "attack": "FGSM",
+  "attack_params": {
+    "eps": 0.4,
+    "steps": 1,
+    "alpha": 0.4
+  },
+  "rows_test": 400000,
+  "threeclass_model": {
+    "root": "models_base3_mlp",
+    "results": "results_base3_training",
+    "name": "DL-MLP",
+    "format": "torch_state_dict+spec"
+  },
+  "clean_baseline": {
+    "nat_metrics": {
+      "samples": 400000,
+      "accuracy": 0.9338725,
+      "precision_macro": 0.9338959720473512,
+      "recall_macro": 0.9338725,
+      "f1_macro": 0.9338716056791818,
+      "balanced_accuracy": 0.9338725,
+      "false_ADV_rate_on_clean": 0.0
+    },
+    "nat_confusion_full": {
+      "labels": [
+        0,
+        1,
+        2
+      ],
+      "matrix": [
+        [
+          186039,
+          13961,
+          0
+        ],
+        [
+          12490,
+          187510,
+          0
+        ],
+        [
+          0,
+          0,
+          0
+        ]
+      ],
+      "total": 400000,
+      "accuracy_from_confusion": 0.9338725
+    }
+  },
+  "adversarial_eval": {
+    "adv_detection_rate_by_model_class2": 0.95359,
+    "adv_detection_rate_by_true_label": {
+      "true0": 0.999875,
+      "true1": 0.907305
+    },
+    "adv_pred_as_nat_rate": 0.04641,
+    "adv_confusion_full": {
+      "labels": [
+        0,
+        1,
+        2
+      ],
+      "matrix": [
+        [
+          0,
+          25,
+          199975
+        ],
+        [
+          0,
+          18539,
+          181461
+        ],
+        [
+          0,
+          0,
+          0
+        ]
+      ],
+      "total": 400000,
+      "accuracy_from_confusion": 0.0463475
+    }
+  },
+  "notes": "Binary eval base. Model's class-2 (ADV) should fire on adversarial inputs."
+}

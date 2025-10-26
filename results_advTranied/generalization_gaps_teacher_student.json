@@ -1,0 +1,14 @@
+{
+  "teacher": {
+    "acc_gap_train_val": 0.00217849619892585,
+    "acc_gap_train_test": 0.00014323253708492523,
+    "auc_gap_train_val": 0.0010489186056146238,
+    "auc_gap_train_test": 0.0001952546739925065
+  },
+  "student": {
+    "acc_gap_train_val": 0.0021434961989258428,
+    "acc_gap_train_test": 0.00012823257458483006,
+    "auc_gap_train_val": 0.0007934595653689147,
+    "auc_gap_train_test": 0.0002196686297456507
+  }
+}

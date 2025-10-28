@@ -67,6 +67,17 @@ CFG = {
     "surrogate_max_iter": 500,
     "surrogate_train_size": 0.8,              # fraction of binary data used for surrogate train
 
+    # detector threshold policy (fancy math lives here)
+    "detector_tau": {
+        "policy": "fpr_budget",   # one of: "fpr_budget" | "min_fp_at_tpr" | "min_cost" | "maxJ" | "EER"
+        "fpr_budget": 0.01,       # used by fpr_budget (e.g., 1% FPR cap)
+        "tpr_min": 0.50,          # used by min_fp_at_tpr (require ≥50% TPR)
+        "cost_fp": 10.0,          # used by min_cost
+        "cost_fn": 1.0,           # used by min_cost
+        "grid": "unique",         # "unique" (all unique scores) or "quantile"
+        "n_grid": 4001            # used if grid == "quantile"
+    },
+
     # batching
     "eval_chunk": 200_000,
     "seed": 42,
@@ -278,6 +289,93 @@ def fpr_control_threshold(scores_nat: np.ndarray, fpr_target: float):
     q = max(0.0, min(1.0, 1.0 - fpr_target))
     return float(np.quantile(scores_nat, q))
 
+# ---------- Fancy math: ROC sweep + τ policies focused on minimizing FPs ----------
+
+def _roc_sweep(scores_nat: np.ndarray, scores_adv: np.ndarray, grid="unique", n_grid=2001):
+    """
+    Fast ROC sweep. Classify ADV if score >= tau.
+    Returns taus, fpr(tau), tpr(tau), fnr(tau) as float32 arrays.
+    """
+    nat = np.asarray(scores_nat, dtype=np.float64)
+    adv = np.asarray(scores_adv, dtype=np.float64)
+    nat.sort(); adv.sort()
+    if grid == "unique":
+        taus = np.unique(np.concatenate([nat, adv]))
+    else:
+        qs = np.linspace(0.0, 1.0, int(n_grid))
+        taus = np.unique(np.quantile(np.concatenate([nat, adv]), qs))
+    # counts >= tau via searchsorted on sorted arrays (left)
+    idx_nat = np.searchsorted(nat, taus, side="left")
+    idx_adv = np.searchsorted(adv, taus, side="left")
+    fpr = (nat.size - idx_nat) / max(1, nat.size)
+    tpr = (adv.size - idx_adv) / max(1, adv.size)
+    fnr = 1.0 - tpr
+    return taus.astype(np.float32), fpr.astype(np.float32), tpr.astype(np.float32), fnr.astype(np.float32)
+
+def _choose_tau(scores_nat, scores_adv, cfg):
+    policy = cfg.get("policy", "fpr_budget")
+    taus, fpr, tpr, fnr = _roc_sweep(scores_nat, scores_adv, cfg.get("grid","unique"), cfg.get("n_grid",2001))
+
+    def pack(i, reason):
+        return {
+            "tau": float(taus[i]),
+            "fpr": float(fpr[i]),
+            "tpr": float(tpr[i]),
+            "fnr": float(fnr[i]),
+            "policy": policy,
+            "reason": reason
+        }
+
+    if policy == "fpr_budget":
+        B = float(cfg.get("fpr_budget", 0.01))
+        feasible = np.where(fpr <= B)[0]
+        if feasible.size:
+            # among feasible, pick highest TPR (tie-breaker: lowest FPR)
+            best = feasible[np.argmax(tpr[feasible])]
+            return pack(int(best), f"FPR<= {B}")
+        # fallback: absolute minimum FPR
+        best = int(np.argmin(fpr))
+        return pack(best, "no tau meets budget; picked min-FPR")
+
+    if policy == "min_fp_at_tpr":
+        T = float(cfg.get("tpr_min", 0.5))
+        feasible = np.where(tpr >= T)[0]
+        if feasible.size:
+            best = feasible[np.argmin(fpr[feasible])]
+            return pack(int(best), f"TPR>= {T}, min FPR")
+        # fallback: max TPR overall
+        best = int(np.argmax(tpr))
+        return pack(best, "no tau meets TPR min; picked max-TPR")
+
+    if policy == "min_cost":
+        c_fp = float(cfg.get("cost_fp", 10.0))
+        c_fn = float(cfg.get("cost_fn", 1.0))
+        cost = c_fp * fpr + c_fn * fnr
+        best = int(np.argmin(cost))
+        out = pack(best, f"min cost: {c_fp}*FPR + {c_fn}*FNR")
+        out["cost"] = float(cost[best])
+        return out
+
+    if policy == "maxJ":
+        J = tpr + (1.0 - fpr) - 1.0
+        best = int(np.argmax(J))
+        out = pack(best, "max Youden J")
+        out["J"] = float(J[best])
+        return out
+
+    if policy == "EER":
+        # pick tau with |FPR - FNR| minimized
+        gap = np.abs(fpr - fnr)
+        best = int(np.argmin(gap))
+        out = pack(best, "equal error rate")
+        out["gap"] = float(gap[best])
+        return out
+
+    # default fallback
+    best = int(np.argmin(fpr))
+    return pack(best, "default: min FPR")
+
+
 # --------------------------- Surrogate attack (linear) ---------------------------
 
 def train_linear_surrogate(Xz: np.ndarray, y: np.ndarray, *, C=1.0, max_iter=500, seed=42):
@@ -478,24 +576,30 @@ def main():
             scores_nat = detector_scores(det_model, D_nat, chunk=CFG["eval_chunk"])
             scores_adv = detector_scores(det_model, D_adv, chunk=CFG["eval_chunk"])
 
-            # thresholds
+            # Reference thresholds
             tau_maxJ, J = youden_j_threshold(scores_nat, scores_adv)
             tau_eer, gap = eer_threshold(scores_nat, scores_adv)
             tau_fpr01 = fpr_control_threshold(scores_nat, 0.01)
             tau_fpr05 = fpr_control_threshold(scores_nat, 0.05)
 
+            # Policy-driven τ (minimize FPs per your objective)
+            tau_choice = _choose_tau(scores_nat, scores_adv, CFG["detector_tau"])
+            tau_star = float(tau_choice["tau"])
+
             ops = {
-                "maxJ":   {"tau": tau_maxJ, "J": J},
-                "EER":    {"tau": tau_eer,  "gap": gap},
-                "FPR@1%": {"tau": tau_fpr01},
-                "FPR@5%": {"tau": tau_fpr05},
+                "maxJ":   {"tau": float(tau_maxJ), "J": float(J)},
+                "EER":    {"tau": float(tau_eer),  "gap": float(gap)},
+                "FPR@1%": {"tau": float(tau_fpr01)},
+                "FPR@5%": {"tau": float(tau_fpr05)},
+                "policy": tau_choice
             }
 
             op_results = {}
             mdl_flag_clean = (yhat_clean == 2)
             mdl_flag_adv   = (yhat_adv == 2)
 
-            for op_name, meta in ops.items():
+            # Evaluate BOTH the policy τ and the references
+            for op_name, meta in {**ops, "_policy_eval": {"tau": tau_star}}.items():
                 tau = float(meta["tau"])
                 det_flag_clean = (scores_nat >= tau)
                 det_flag_adv   = (scores_adv >= tau)
@@ -516,18 +620,12 @@ def main():
 
                 op_results[op_name] = {
                     "tau": tau,
-                    "detector": {
-                        "fpr_on_clean": fpr_clean,
-                        "tpr_on_adv":   tpr_adv
-                    },
+                    "detector": {"fpr_on_clean": fpr_clean, "tpr_on_adv": tpr_adv},
                     "threeclass_model": {
                         "adv_detection_rate_by_model_class2": float(mdl_flag_adv.mean()),
                         "false_ADV_rate_on_clean": float(mdl_flag_clean.mean())
                     },
-                    "combined_union": {
-                        "fpr_on_clean": union_fpr_clean,
-                        "tpr_on_adv":   union_tpr_adv
-                    },
+                    "combined_union": {"fpr_on_clean": union_fpr_clean, "tpr_on_adv": union_tpr_adv},
                     "model_catch_rate_on_detector_accepted_adv": mdl_catch_on_accepted_adv
                 }
 
@@ -556,10 +654,11 @@ def main():
                     "maxJ": {"tau": float(tau_maxJ), "J": float(J)},
                     "EER":  {"tau": float(tau_eer),  "gap": float(gap)},
                     "FPR@1%": {"tau": float(tau_fpr01)},
-                    "FPR@5%": {"tau": float(tau_fpr05)}
+                    "FPR@5%": {"tau": float(tau_fpr05)},
+                    "tau_policy": tau_choice
                 },
                 "ops": op_results,
-                "notes": "Detector score=P(ADV). Combined=detector OR (model predicts class 2)."
+                "notes": "Detector score=P(ADV). τ chosen by policy prioritizing low FPR on clean; 'combined_union' is detector OR model class-2."
             }, out_wd / f"{atk}.json")
 
         except FileNotFoundError as e:
@@ -568,7 +667,7 @@ def main():
                 "timestamp": now_utc_str(),
                 "attack": atk,
                 "note": f"Detector not evaluated: {e}"
-            }, out_wd / f"{atk.json}")
+            }, out_wd / f"{atk}.json")
 
     print("[DONE] Wrote results to", results_root)
 

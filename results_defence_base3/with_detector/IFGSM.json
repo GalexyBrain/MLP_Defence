@@ -1,5 +1,5 @@
 {
-  "timestamp": "2025-10-26T06:51:04.718393+00:00",
+  "timestamp": "2025-10-26T07:09:12.203676+00:00",
   "attack": "IFGSM",
   "attack_params": {
     "eps": 0.4,
@@ -98,6 +98,14 @@
     },
     "FPR@5%": {
       "tau": 0.9999991655349731
+    },
+    "tau_policy": {
+      "tau": 0.9999998211860657,
+      "fpr": 0.00970499962568283,
+      "tpr": 0.8298100233078003,
+      "fnr": 0.1701900064945221,
+      "policy": "fpr_budget",
+      "reason": "FPR<= 0.01"
     }
   },
   "ops": {
@@ -164,7 +172,39 @@
         "tpr_on_adv": 0.953705
       },
       "model_catch_rate_on_detector_accepted_adv": 0.2974962063732929
+    },
+    "policy": {
+      "tau": 0.9999998211860657,
+      "detector": {
+        "fpr_on_clean": 0.009705,
+        "tpr_on_adv": 0.82981
+      },
+      "threeclass_model": {
+        "adv_detection_rate_by_model_class2": 0.95359,
+        "false_ADV_rate_on_clean": 0.0
+      },
+      "combined_union": {
+        "fpr_on_clean": 0.009705,
+        "tpr_on_adv": 0.953685
+      },
+      "model_catch_rate_on_detector_accepted_adv": 0.72786297667313
+    },
+    "_policy_eval": {
+      "tau": 0.9999998211860657,
+      "detector": {
+        "fpr_on_clean": 0.009705,
+        "tpr_on_adv": 0.82981
+      },
+      "threeclass_model": {
+        "adv_detection_rate_by_model_class2": 0.95359,
+        "false_ADV_rate_on_clean": 0.0
+      },
+      "combined_union": {
+        "fpr_on_clean": 0.009705,
+        "tpr_on_adv": 0.953685
+      },
+      "model_catch_rate_on_detector_accepted_adv": 0.72786297667313
     }
   },
-  "notes": "Detector score=P(ADV). Combined=detector OR (model predicts class 2)."
+  "notes": "Detector score=P(ADV). \u03c4 chosen by policy prioritizing low FPR on clean; 'combined_union' is detector OR model class-2."
 }

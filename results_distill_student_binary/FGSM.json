@@ -1,0 +1,130 @@
+{
+  "timestamp": "2025-10-28T12:44:54.580811+00:00",
+  "attack": "FGSM",
+  "attack_params": {
+    "eps": 0.4,
+    "steps": 1,
+    "alpha": 0.4
+  },
+  "rows_test": 400000,
+  "student_model": {
+    "root": "/home/galexybrain/Desktop/Defence_For_MLP/models_advTranied",
+    "results": "/home/galexybrain/Desktop/Defence_For_MLP/results_advTranied",
+    "name": "DistillStudent-MLP",
+    "format": "torch_state_dict+spec_or_module",
+    "weights_path_used": "/home/galexybrain/Desktop/Defence_For_MLP/models_advTranied/model.pt"
+  },
+  "clean_baseline": {
+    "metrics": {
+      "samples": 400000,
+      "accuracy": 0.893885,
+      "precision": 0.8983263386762401,
+      "recall": 0.88831,
+      "f1": 0.8932900922643738,
+      "balanced_accuracy": 0.893885,
+      "mcc": 0.7878189733343254,
+      "kappa": 0.78777,
+      "roc_auc": 0.957545589025,
+      "pr_auc": 0.9647167815223593,
+      "specificity": 0.89946,
+      "confusion": {
+        "tn": 179892,
+        "fp": 20108,
+        "fn": 22338,
+        "tp": 177662
+      },
+      "brier": 0.10470188217729712,
+      "log_loss_ce": 0.6240017207748425,
+      "ece": 0.10312414151704623
+    },
+    "thresholds_from_clean": {
+      "t_f1": 0.27,
+      "t_youdenJ": 0.27
+    }
+  },
+  "adversarial_eval": {
+    "metrics@0.5": {
+      "samples": 400000,
+      "accuracy": 0.893875,
+      "precision": 0.8983242822325375,
+      "recall": 0.88829,
+      "f1": 0.8932789630084019,
+      "balanced_accuracy": 0.893875,
+      "mcc": 0.787799147949637,
+      "kappa": 0.78775,
+      "roc_auc": 0.9271394867375,
+      "pr_auc": 0.9464827818863921,
+      "specificity": 0.89946,
+      "confusion": {
+        "tn": 179892,
+        "fp": 20108,
+        "fn": 22342,
+        "tp": 177658
+      },
+      "brier": 0.10473583288654183,
+      "log_loss_ce": 0.6268381096470503,
+      "ece": 0.10272452820506939
+    },
+    "metrics@t_f1(clean)": {
+      "samples": 400000,
+      "accuracy": 0.8941575,
+      "precision": 0.8980966665151676,
+      "recall": 0.88921,
+      "f1": 0.8936312405626838,
+      "balanced_accuracy": 0.8941574999999999,
+      "mcc": 0.7883535951990311,
+      "kappa": 0.788315,
+      "roc_auc": 0.9271394867375,
+      "pr_auc": 0.9464827818863921,
+      "specificity": 0.899105,
+      "confusion": {
+        "tn": 179821,
+        "fp": 20179,
+        "fn": 22158,
+        "tp": 177842
+      },
+      "brier": 0.10473583288654183,
+      "log_loss_ce": 0.6268381096470503,
+      "ece": 0.10272452820506939
+    },
+    "metrics@t_J(clean)": {
+      "samples": 400000,
+      "accuracy": 0.8941575,
+      "precision": 0.8980966665151676,
+      "recall": 0.88921,
+      "f1": 0.8936312405626838,
+      "balanced_accuracy": 0.8941574999999999,
+      "mcc": 0.7883535951990311,
+      "kappa": 0.788315,
+      "roc_auc": 0.9271394867375,
+      "pr_auc": 0.9464827818863921,
+      "specificity": 0.899105,
+      "confusion": {
+        "tn": 179821,
+        "fp": 20179,
+        "fn": 22158,
+        "tp": 177842
+      },
+      "brier": 0.10473583288654183,
+      "log_loss_ce": 0.6268381096470503,
+      "ece": 0.10272452820506939
+    },
+    "confusion@0.5": {
+      "labels": [
+        0,
+        1
+      ],
+      "matrix": [
+        [
+          179892,
+          20108
+        ],
+        [
+          22342,
+          177658
+        ]
+      ]
+    }
+  },
+  "notes": "Binary evaluation in standardized space; surrogate-crafted adversarials with L_inf box + per-feature z-bounds."
+}

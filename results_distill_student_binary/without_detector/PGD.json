@@ -1,11 +1,14 @@
 {
-  "timestamp": "2025-10-28T12:45:10.206425+00:00",
+  "timestamp": "2025-10-28T13:17:47.675356+00:00",
   "attack": "PGD",
+  "attack_mode": "surrogate",
   "attack_params": {
     "eps": 0.6,
     "steps": 30,
-    "alpha": 0.1
+    "alpha": 0.1,
+    "random_start": true
   },
+  "craft_time_seconds": 4.030553817749023,
   "rows_test": 400000,
   "student_model": {
     "root": "/home/galexybrain/Desktop/Defence_For_MLP/models_advTranied",
@@ -41,6 +44,12 @@
       "t_f1": 0.27,
       "t_youdenJ": 0.27
     }
+  },
+  "attack_diagnostics": {
+    "l_inf_mean": 0.5713905096054077,
+    "l_inf_max": 0.600006103515625,
+    "fraction_nonzero": 0.9523175,
+    "flip_rate_vs_clean@0.5": 8.5e-05
   },
   "adversarial_eval": {
     "metrics@0.5": {
@@ -126,5 +135,5 @@
       ]
     }
   },
-  "notes": "Binary evaluation in standardized space; surrogate-crafted adversarials with L_inf box + per-feature z-bounds."
+  "notes": "Binary evaluation in standardized space; clamped to L_inf \u03b5-ball and per-feature z-bounds."
 }

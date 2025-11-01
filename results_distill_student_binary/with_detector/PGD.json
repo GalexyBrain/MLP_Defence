@@ -1,0 +1,124 @@
+{
+  "timestamp": "2025-10-28T13:19:05.846956+00:00",
+  "attack": "PGD",
+  "attack_mode": "surrogate",
+  "attack_params": {
+    "eps": 0.6,
+    "steps": 30,
+    "alpha": 0.1,
+    "random_start": true
+  },
+  "craft_time_seconds": 4.030553817749023,
+  "rows_test": 400000,
+  "student_model": {
+    "root": "/home/galexybrain/Desktop/Defence_For_MLP/models_advTranied",
+    "results": "/home/galexybrain/Desktop/Defence_For_MLP/results_advTranied",
+    "name": "DistillStudent-MLP",
+    "format": "torch_state_dict+spec_or_module",
+    "weights_path_used": "/home/galexybrain/Desktop/Defence_For_MLP/models_advTranied/model.pt"
+  },
+  "clean_baseline": {
+    "metrics": {
+      "samples": 400000,
+      "accuracy": 0.893885,
+      "precision": 0.8983263386762401,
+      "recall": 0.88831,
+      "f1": 0.8932900922643738,
+      "balanced_accuracy": 0.893885,
+      "mcc": 0.7878189733343254,
+      "kappa": 0.78777,
+      "roc_auc": 0.957545589025,
+      "pr_auc": 0.9647167815223593,
+      "specificity": 0.89946,
+      "confusion": {
+        "tn": 179892,
+        "fp": 20108,
+        "fn": 22338,
+        "tp": 177662
+      },
+      "brier": 0.10470188217729712,
+      "log_loss_ce": 0.6240017207748425,
+      "ece": 0.10312414151704623
+    },
+    "thresholds_from_clean": {
+      "t_f1": 0.27,
+      "t_youdenJ": 0.27
+    }
+  },
+  "attack_diagnostics": {
+    "l_inf_mean": 0.5713905096054077,
+    "l_inf_max": 0.600006103515625,
+    "fraction_nonzero": 0.9523175,
+    "flip_rate_vs_clean@0.5": 8.5e-05
+  },
+  "student_only@0.5": {
+    "metrics": {
+      "samples": 400000,
+      "accuracy": 0.8938,
+      "precision": 0.8983088562527815,
+      "recall": 0.88814,
+      "f1": 0.8931954864533258,
+      "balanced_accuracy": 0.8938,
+      "mcc": 0.7876504673274252,
+      "kappa": 0.7876,
+      "roc_auc": 0.8771098868875,
+      "pr_auc": 0.9142410863536623,
+      "specificity": 0.89946,
+      "confusion": {
+        "tn": 179892,
+        "fp": 20108,
+        "fn": 22372,
+        "tp": 177628
+      },
+      "brier": 0.10482967519808492,
+      "log_loss_ce": 0.6299497633099368,
+      "ece": 0.10261316881063512
+    },
+    "confusion": {
+      "labels": [
+        0,
+        1
+      ],
+      "matrix": [
+        [
+          179892,
+          20108
+        ],
+        [
+          22372,
+          177628
+        ]
+      ]
+    }
+  },
+  "detector": {
+    "name": "Defense-LGBM",
+    "tau_policy_choice": {
+      "tau": 1.0,
+      "fpr": 0.04072500020265579,
+      "tpr": 0.8626000285148621,
+      "fnr": 0.13740000128746033,
+      "policy": "fpr_budget",
+      "reason": "no tau meets budget; picked min-FPR"
+    },
+    "scores": {
+      "clean_summary": {
+        "mean": 0.9539009928703308,
+        "std": 0.1601807177066803
+      },
+      "adv_summary": {
+        "mean": 0.9799467325210571,
+        "std": 0.11343467980623245
+      }
+    },
+    "detector_alone": {
+      "fpr_on_clean": 0.040725,
+      "tpr_on_adv": 0.8626
+    },
+    "combined_union(student OR detector)": {
+      "fpr_on_clean": 0.5229775,
+      "tpr_on_adv": 0.9477925
+    }
+  },
+  "notes": "Detector evaluated on original-scale features (inverse transform of z). Union uses model@0.5."
+}

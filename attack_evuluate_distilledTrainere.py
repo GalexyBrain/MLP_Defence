@@ -1,30 +1,21 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-attack_evaluate_distilled_student_binary.py — Evaluate a **binary** DistillTrainer v1 Student
-(2-logit head: softmax over {0,1}) against adversarial examples crafted from a binary dataset.
-
-- NO base-3 support. Strictly 2 classes.
-- Loads scaler + feature order from:   models_advTranied/_global_dl/
-- Reconstructs Student from model_spec: results_advTranied/DistillStudent-MLP/model_spec.json
-- Loads weights from:                  models_advTranied/DistillStudent-MLP/model.pt
-  Fallback (trainer bug):              models_advTranied/model.pt
-- Attacks in standardized z-space (FGSM, IFGSM, PGD) using a LogisticRegression surrogate.
-- Outputs JSON per attack with rich metrics + threshold sweep; optional CSV of adv samples.
-
-Outputs
--------
-results_distill_student_binary/
-  FGSM.json
-  IFGSM.json
-  PGD.json
-  (optional) FGSM_adv_samples.csv, etc. if save_adv_csv=True
+attack_evaluate_distilled_student_binary.py — Binary Student eval with/without detector.
+- Strictly 2 classes (no base-3).
+- Supports two attack modes in standardized z-space:
+    * attack_mode="surrogate"         -> LR-based FGSM/IFGSM/PGD (fast)
+    * attack_mode="whitebox_student"  -> true gradient PGD on the Student (slower, heavier)
+- Produces:
+    results_distill_student_binary/
+      with_detector/{FGSM,IFGSM,PGD}.json
+      without_detector/{FGSM,IFGSM,PGD}.json
 """
 
 from __future__ import annotations
 from pathlib import Path
 from datetime import datetime, timezone
-import json, warnings, random
+import time, json, warnings, random
 
 import numpy as np
 import pandas as pd
@@ -54,7 +45,7 @@ CFG = {
     "label_col": "label",
 
     # DistillTrainer v1 artifacts (STUDENT ONLY)
-    "student_models_root":  "models_advTranied",     # has _global_dl and weights (likely at root)
+    "student_models_root":  "models_advTranied",     # has _global_dl and weights (often at root)
     "student_results_root": "results_advTranied",    # has DistillStudent-MLP/model_spec.json
     "student_name":         "DistillStudent-MLP",
 
@@ -62,18 +53,38 @@ CFG = {
 
     # Attacks in z-space (standardized features)
     "attacks": ["FGSM", "IFGSM", "PGD"],
+    "attack_mode": "surrogate",         # "surrogate" | "whitebox_student"
     "fgsm_eps": 0.40,
-    "ifgsm_eps": 0.40, "ifgsm_steps": 20,     # alpha = eps/steps
-    "pgd_eps": 0.60,  "pgd_alpha": 0.10, "pgd_steps": 30,
+    "ifgsm_eps": 0.40, "ifgsm_steps": 20,             # alpha = eps/steps
+    "pgd_eps": 0.60,  "pgd_alpha": 0.10, "pgd_steps": 30, "pgd_random_start": True,
 
     # Surrogate (LogisticRegression) for crafting in z-space
     "surrogate_C": 1.0,
     "surrogate_max_iter": 500,
-    "surrogate_train_size": 0.8,              # fraction of binary data used for surrogate train
+    "surrogate_train_size": 0.8,                      # fraction of binary data used for surrogate train
 
-    # Runtime
-    "device": "auto",             # "auto" | "cpu" | "cuda"
+    # Optional external detector (e.g., LightGBM)
+    # expects: <root>/<name>/model.joblib and feature_columns.json
+    "detector": {
+        "enabled": True,
+        "root": "models",
+        "name": "Defense-LGBM",
+        # Threshold policy to minimize FPs on clean (set one of below in 'policy')
+        "tau_policy": {
+            "policy": "fpr_budget",   # "fpr_budget" | "min_fp_at_tpr" | "min_cost" | "maxJ" | "EER"
+            "fpr_budget": 0.01,
+            "tpr_min": 0.50,
+            "cost_fp": 10.0,
+            "cost_fn": 1.0,
+            "grid": "unique",         # "unique" or "quantile"
+            "n_grid": 4001
+        }
+    },
+
+    # Runtime & memory
+    "device": "auto",                   # "auto" | "cpu" | "cuda"
     "eval_chunk": 200_000,
+    "attack_batch": 200_000,            # batch for crafting (both modes)
     "seed": 42,
 
     # Outputs
@@ -328,12 +339,7 @@ def linear_params(est):
     raise RuntimeError("Linear parameters not found for surrogate.")
 
 def attack_linear_fgsm_pgd(estimator, Xz, y, *, steps, eps, alpha, z_min, z_max, batch=200_000):
-    """
-    White-box FGSM/IFGSM/PGD against a linear logistic surrogate in z-space.
-    - steps=1, alpha=eps → FGSM
-    - steps>1 → iterative PGD with step alpha
-    Clamped to L_inf eps-box around X0 and to featurewise [z_min, z_max].
-    """
+    # LR-based FGSM/IFGSM/PGD in z-space (fast)
     w, b = linear_params(estimator)
     sign_w = np.sign(w).astype(np.float32)
     X_adv = Xz.copy().astype(np.float32, copy=False)
@@ -356,8 +362,188 @@ def attack_linear_fgsm_pgd(estimator, Xz, y, *, steps, eps, alpha, z_min, z_max,
         X_adv[s:e] = Xa; s = e
     return X_adv
 
+# ====================== White-box attack on Student ======================
+def attack_whitebox_student(model: nn.Module, Xz, y, *, steps, eps, alpha, z_min, z_max,
+                            random_start=True, batch=200_000, device="cpu"):
+    # PGD/IFGSM/FGSM vs student, untargeted CE loss (slow)
+    model.eval()
+    X0 = torch.from_numpy(Xz.astype(np.float32, copy=False))
+    yt = torch.from_numpy(to_int01(y)).long()
+    N, D = X0.shape
+    out = torch.empty_like(X0)
+    bs = int(batch)
+
+    for s in range(0, N, bs):
+        e = min(N, s + bs)
+        xb0 = X0[s:e].to(device)
+        yb  = yt[s:e].to(device)
+
+        if steps == 1:
+            # FGSM
+            xb = xb0.clone().detach().requires_grad_(True)
+            logits = model(xb)
+            loss = F.cross_entropy(logits, yb, reduction="mean")
+            loss.backward()
+            grad = xb.grad.detach().sign()
+            adv = xb + alpha * grad
+            adv = torch.max(torch.min(adv, xb0 + eps), xb0 - eps)
+            adv = torch.max(adv, torch.as_tensor(z_min, device=device))
+            adv = torch.min(adv, torch.as_tensor(z_max, device=device))
+        else:
+            # iterative (IFGSM/PGD)
+            if random_start:
+                xb = xb0 + (2*torch.rand_like(xb0, device=device)-1) * eps
+                xb = torch.max(torch.min(xb, xb0 + eps), xb0 - eps)
+                xb = torch.max(xb, torch.as_tensor(z_min, device=device))
+                xb = torch.min(xb, torch.as_tensor(z_max, device=device))
+            else:
+                xb = xb0.clone()
+            xb = xb.detach().requires_grad_(True)
+
+            for _ in range(int(steps)):
+                logits = model(xb)
+                loss = F.cross_entropy(logits, yb, reduction="mean")
+                loss.backward()
+                with torch.no_grad():
+                    grad = xb.grad.detach().sign()
+                    xb = xb + alpha * grad
+                    xb = torch.max(torch.min(xb, xb0 + eps), xb0 - eps)
+                    xb = torch.max(xb, torch.as_tensor(z_min, device=device))
+                    xb = torch.min(xb, torch.as_tensor(z_max, device=device))
+                xb = xb.detach().requires_grad_(True)
+            adv = xb.detach()
+
+        out[s:e] = adv.cpu()
+
+    return out.numpy().astype(np.float32, copy=False)
+
+# ====================== Detector helpers (optional) ======================
+def load_detector(models_root: Path, name: str):
+    mdir = models_root / name
+    model = joblib.load(mdir / "model.joblib")
+    det_feats = _load_feature_list(mdir / "feature_columns.json")
+    return model, list(det_feats)
+
+def detector_scores(est, X_raw: np.ndarray, chunk: int = 200_000):
+    N = X_raw.shape[0]; out = np.empty((N,), dtype=np.float32)
+    has_proba = hasattr(est, "predict_proba"); has_dec = hasattr(est, "decision_function")
+    i = 0
+    while i < N:
+        j = min(N, i + chunk)
+        xb = X_raw[i:j]
+        if has_proba:
+            p = est.predict_proba(xb); p = p[0] if isinstance(p, list) else p
+            p = np.asarray(p)
+            out[i:j] = p[:, 1] if (p.ndim == 2 and p.shape[1] == 2) else p.ravel()
+        elif has_dec:
+            z = np.asarray(est.decision_function(xb)).ravel()
+            out[i:j] = (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+        else:
+            out[i:j] = np.asarray(est.predict(xb)).astype(np.float32)
+        i = j
+    return out
+
+def youden_j_threshold(scores_nat: np.ndarray, scores_adv: np.ndarray):
+    s = np.concatenate([scores_nat, scores_adv])
+    qs = np.unique(np.quantile(s, np.linspace(0.0, 1.0, 501)))
+    best_tau, best_j = 0.5, -1.0
+    for t in qs:
+        tp = (scores_adv >= t).mean(); fp = (scores_nat >= t).mean(); tn = 1.0 - fp
+        j = tp + tn - 1.0
+        if j > best_j: best_j, best_tau = j, float(t)
+    return best_tau, float(best_j)
+
+def eer_threshold(scores_nat: np.ndarray, scores_adv: np.ndarray):
+    qs = np.unique(np.quantile(np.concatenate([scores_nat, scores_adv]), np.linspace(0.0, 1.0, 2001)))
+    best_tau, best_gap = 0.5, 1e9
+    for t in qs:
+        fpr = (scores_nat >= t).mean()
+        fnr = (scores_adv < t).mean()
+        gap = abs(fpr - fnr)
+        if gap < best_gap: best_gap, best_tau = gap, float(t)
+    return best_tau, float(best_gap)
+
+def fpr_control_threshold(scores_nat: np.ndarray, fpr_target: float):
+    q = max(0.0, min(1.0, 1.0 - fpr_target))
+    return float(np.quantile(scores_nat, q))
+
+def _roc_sweep(scores_nat: np.ndarray, scores_adv: np.ndarray, grid="unique", n_grid=2001):
+    nat = np.asarray(scores_nat, dtype=np.float64)
+    adv = np.asarray(scores_adv, dtype=np.float64)
+    nat.sort(); adv.sort()
+    if grid == "unique":
+        taus = np.unique(np.concatenate([nat, adv]))
+    else:
+        qs = np.linspace(0.0, 1.0, int(n_grid))
+        taus = np.unique(np.quantile(np.concatenate([nat, adv]), qs))
+    idx_nat = np.searchsorted(nat, taus, side="left")
+    idx_adv = np.searchsorted(adv, taus, side="left")
+    fpr = (nat.size - idx_nat) / max(1, nat.size)
+    tpr = (adv.size - idx_adv) / max(1, adv.size)
+    fnr = 1.0 - tpr
+    return taus.astype(np.float32), fpr.astype(np.float32), tpr.astype(np.float32), fnr.astype(np.float32)
+
+def _choose_tau(scores_nat, scores_adv, cfg):
+    policy = cfg.get("policy", "fpr_budget")
+    taus, fpr, tpr, fnr = _roc_sweep(scores_nat, scores_adv, cfg.get("grid","unique"), cfg.get("n_grid",2001))
+
+    def pack(i, reason):
+        return {
+            "tau": float(taus[i]),
+            "fpr": float(fpr[i]),
+            "tpr": float(tpr[i]),
+            "fnr": float(fnr[i]),
+            "policy": policy,
+            "reason": reason
+        }
+
+    if policy == "fpr_budget":
+        B = float(cfg.get("fpr_budget", 0.01))
+        feasible = np.where(fpr <= B)[0]
+        if feasible.size:
+            best = feasible[np.argmax(tpr[feasible])]
+            return pack(int(best), f"FPR<= {B}")
+        best = int(np.argmin(fpr))
+        return pack(best, "no tau meets budget; picked min-FPR")
+
+    if policy == "min_fp_at_tpr":
+        T = float(cfg.get("tpr_min", 0.5))
+        feasible = np.where(tpr >= T)[0]
+        if feasible.size:
+            best = feasible[np.argmin(fpr[feasible])]
+            return pack(int(best), f"TPR>= {T}, min FPR")
+        best = int(np.argmax(tpr))
+        return pack(best, "no tau meets TPR min; picked max-TPR")
+
+    if policy == "min_cost":
+        c_fp = float(cfg.get("cost_fp", 10.0))
+        c_fn = float(cfg.get("cost_fn", 1.0))
+        cost = c_fp * fpr + c_fn * fnr
+        best = int(np.argmin(cost))
+        out = pack(best, f"min cost: {c_fp}*FPR + {c_fn}*FNR")
+        out["cost"] = float(cost[best])
+        return out
+
+    if policy == "maxJ":
+        J = tpr + (1.0 - fpr) - 1.0
+        best = int(np.argmax(J))
+        out = pack(best, "max Youden J")
+        out["J"] = float(J[best])
+        return out
+
+    if policy == "EER":
+        gap = np.abs(fpr - fnr)
+        best = int(np.argmin(gap))
+        out = pack(best, "equal error rate")
+        out["gap"] = float(gap[best])
+        return out
+
+    best = int(np.argmin(fpr))
+    return pack(best, "default: min FPR")
+
 # ============================= Orchestration =============================
 def main():
+    t0 = time.time()
     seed_everything(int(CFG["seed"]))
 
     # Device
@@ -371,6 +557,8 @@ def main():
 
     # Outputs
     results_root = ensure_dir(Path(CFG["results_root"]))
+    out_wo = ensure_dir(results_root / "without_detector")
+    out_wd = ensure_dir(results_root / "with_detector")
     print(f"[INFO] Results dir: {results_root.resolve()}")
 
     # ---- Load Student globals & model
@@ -386,7 +574,7 @@ def main():
     assert CFG["label_col"] in dfb.columns, f"Missing label column '{CFG['label_col']}' in binary dataset."
     y_all = to_int01(dfb[CFG["label_col"]])
 
-    # Safe column assembly (no scalar .astype())
+    # Safe column assembly
     Xb_raw = pd.DataFrame(index=dfb.index)
     for c in feat_s:
         if c in dfb.columns:
@@ -406,31 +594,60 @@ def main():
     )
     Xz_tr, Xz_te = Xb_z[idx_tr], Xb_z[idx_te]
     y_tr,  y_te  = y_all[idx_tr], y_all[idx_te]
+    Xraw_te = Xb_raw.to_numpy(np.float32)[idx_te]  # for detector
 
-    # z-bounds from surrogate train (fallback to global bounds if available)
+    # z-bounds
     z_min = Xz_tr.min(axis=0).astype(np.float32)
     z_max = Xz_tr.max(axis=0).astype(np.float32)
     if z_lo_global is not None and z_hi_global is not None:
         z_min = np.minimum(z_min, z_lo_global.astype(np.float32))
         z_max = np.maximum(z_max, z_hi_global.astype(np.float32))
 
-    # ---- Train linear surrogate (binary) on z-space
-    print("[SURROGATE] Training LogisticRegression in z-space...")
-    surrogate = train_linear_surrogate(Xz_tr, y_tr, C=CFG["surrogate_C"],
-                                       max_iter=CFG["surrogate_max_iter"], seed=CFG["seed"])
+    # ---- Train linear surrogate (if needed)
+    attack_mode = str(CFG.get("attack_mode", "surrogate")).lower()
+    if attack_mode == "surrogate":
+        print("[SURROGATE] Training LogisticRegression in z-space...")
+        surrogate = train_linear_surrogate(Xz_tr, y_tr, C=CFG["surrogate_C"],
+                                           max_iter=CFG["surrogate_max_iter"], seed=CFG["seed"])
+    else:
+        surrogate = None
+        print("[WHITEBOX] Using Student gradients for attacks...")
 
     # ---- Clean baseline on Student
     print("[CLEAN] Inference on test split...")
     p_clean = torch_prob_pos(student, Xz_te, chunk=CFG["eval_chunk"], device=device)
     yhat_clean = (p_clean >= 0.5).astype(int)
     clean_metrics = rich_metrics_binary(y_te, p_clean, yhat_clean, ece_bins=15)
-    sweep_clean, t_f1_clean, t_j_clean = sweep_thresholds(y_te, p_clean)
+    _, t_f1_clean, t_j_clean = sweep_thresholds(y_te, p_clean)
     print(f"[CLEAN] t_f1={t_f1_clean:.4f}  t_J={t_j_clean:.4f}  AUC={clean_metrics.get('roc_auc')}")
+
+    # Pre-compute detector on CLEAN (used in with_detector ops)
+    detector_ready = False
+    if CFG["detector"].get("enabled", True):
+        try:
+            det_model, det_feats = load_detector(Path(CFG["detector"]["root"]), CFG["detector"]["name"])
+            # Build detector feature matrix from RAW (original scale)
+            def build_D(df_src_arr):
+                df_src = pd.DataFrame(df_src_arr, columns=feat_s)
+                cols = []
+                for c in det_feats:
+                    if c in df_src.columns:
+                        cols.append(pd.to_numeric(df_src[c], errors="coerce").fillna(0.0).astype(np.float32).to_numpy())
+                    else:
+                        cols.append(np.zeros(df_src.shape[0], np.float32))
+                return np.stack(cols, axis=1).astype(np.float32)
+            D_clean = build_D(scaler_s.inverse_transform(Xz_te))
+            scores_clean_det = detector_scores(det_model, D_clean, chunk=CFG["eval_chunk"])
+            detector_ready = True
+        except FileNotFoundError as e:
+            print(f"[DETECTOR] Not available: {e}")
+            detector_ready = False
 
     # ---------------------- Per-attack loop ----------------------
     attacks = [a.strip().upper() for a in CFG["attacks"] if a and isinstance(a, str)]
     if not attacks:
         print("[WARN] CFG['attacks'] is empty. Nothing to do.")
+
     for atk in attacks:
         if atk == "FGSM":
             steps = 1; eps = float(CFG["fgsm_eps"]); alpha = eps
@@ -441,27 +658,56 @@ def main():
         else:
             print(f"[SKIP] Unknown attack: {atk}"); continue
 
-        print(f"[{atk}] Crafting adversarial z with steps={steps}, eps={eps}, alpha={alpha} ...")
-        Xz_adv = attack_linear_fgsm_pgd(
-            surrogate, Xz_te, y_te.astype(np.float32),
-            steps=steps, eps=eps, alpha=alpha,
-            z_min=z_min, z_max=z_max, batch=CFG["eval_chunk"]
-        )
+        print(f"[{atk}] Crafting: mode={attack_mode} steps={steps}, eps={eps}, alpha={alpha} ...")
+        t_atk = time.time()
+        if attack_mode == "surrogate":
+            Xz_adv = attack_linear_fgsm_pgd(
+                surrogate, Xz_te, y_te.astype(np.float32),
+                steps=steps, eps=eps, alpha=alpha,
+                z_min=z_min, z_max=z_max, batch=CFG["attack_batch"]
+            )
+        else:
+            Xz_adv = attack_whitebox_student(
+                student, Xz_te, y_te,
+                steps=steps, eps=eps, alpha=alpha, z_min=z_min, z_max=z_max,
+                random_start=bool(CFG.get("pgd_random_start", True)),
+                batch=CFG["attack_batch"], device=device
+            )
+        t_atk = time.time() - t_atk
+        print(f"[{atk}] Crafting time: {t_atk:.2f}s")
 
+        # Diagnostics of perturbation
+        d = np.abs(Xz_adv - Xz_te)
+        linf = np.max(d, axis=1)
+        diag = {
+            "l_inf_mean": float(linf.mean()),
+            "l_inf_max": float(linf.max()),
+            "fraction_nonzero": float((linf > 0).mean())
+        }
+
+        # Inference on adversarial
         print(f"[{atk}] Inference on adversarial...")
         p_adv = torch_prob_pos(student, Xz_adv, chunk=CFG["eval_chunk"], device=device)
-        yhat_adv = (p_adv >= 0.5).astype(int)
+        yhat_adv_05 = (p_adv >= 0.5).astype(int)
         yhat_adv_f1 = (p_adv >= float(t_f1_clean)).astype(int)
         yhat_adv_j  = (p_adv >= float(t_j_clean)).astype(int)
 
-        m_adv_default = rich_metrics_binary(y_te, p_adv, yhat_adv, ece_bins=15)
+        # Flip rate vs clean @0.5
+        flip_rate = float((yhat_adv_05 != yhat_clean).mean())
+
+        # Metrics
+        m_adv_default = rich_metrics_binary(y_te, p_adv, yhat_adv_05, ece_bins=15)
         m_adv_at_f1   = rich_metrics_binary(y_te, p_adv, yhat_adv_f1, ece_bins=15)
         m_adv_at_j    = rich_metrics_binary(y_te, p_adv, yhat_adv_j, ece_bins=15)
 
-        out = {
+        # ---------- WITHOUT DETECTOR ----------
+        out_wo_path = out_wo / f"{atk}.json"
+        save_json({
             "timestamp": now_utc_str(),
             "attack": atk,
-            "attack_params": {"eps": eps, "steps": steps, "alpha": alpha},
+            "attack_mode": attack_mode,
+            "attack_params": {"eps": eps, "steps": steps, "alpha": alpha, "random_start": bool(CFG.get("pgd_random_start", True))},
+            "craft_time_seconds": t_atk,
             "rows_test": int(len(y_te)),
             "student_model": {
                 "root": str(models_root.resolve()),
@@ -477,19 +723,21 @@ def main():
                     "t_youdenJ": float(t_j_clean)
                 }
             },
+            "attack_diagnostics": diag | {"flip_rate_vs_clean@0.5": flip_rate},
             "adversarial_eval": {
                 "metrics@0.5": m_adv_default,
                 "metrics@t_f1(clean)": m_adv_at_f1,
                 "metrics@t_J(clean)": m_adv_at_j,
                 "confusion@0.5": {
                     "labels": [0,1],
-                    "matrix": confusion_matrix(y_te, yhat_adv, labels=[0,1]).tolist()
+                    "matrix": confusion_matrix(y_te, yhat_adv_05, labels=[0,1]).tolist()
                 }
             },
-            "notes": "Binary evaluation in standardized space; surrogate-crafted adversarials with L_inf box + per-feature z-bounds."
-        }
+            "notes": "Binary evaluation in standardized space; clamped to L_inf ε-ball and per-feature z-bounds."
+        }, out_wo_path)
+        print(f"[{atk}] Wrote JSON (without_detector) -> {out_wo_path.resolve()}")
 
-        # Optional raw dump
+        # Optional CSV dump (adversarial samples in original scale)
         if CFG["save_adv_csv"]:
             Xraw_adv = scaler_s.inverse_transform(Xz_adv).astype(np.float32, copy=False)
             df_out = pd.DataFrame(Xraw_adv, columns=feat_s)
@@ -497,17 +745,98 @@ def main():
             df_out["prob_clean"] = p_clean.astype(np.float32)
             df_out["prob_adv"]   = p_adv.astype(np.float32)
             df_out["pred_clean@0.5"] = (p_clean >= 0.5).astype(int)
-            df_out["pred_adv@0.5"]   = yhat_adv.astype(int)
-            csv_path = results_root / f"{atk}_adv_samples.csv"
+            df_out["pred_adv@0.5"]   = yhat_adv_05.astype(int)
+            csv_path = out_wo_path.with_name(f"{atk}_adv_samples.csv")
             df_out.to_csv(csv_path, index=False)
             print(f"[{atk}] Wrote samples CSV -> {csv_path.resolve()}")
 
-        # Save JSON
-        json_path = results_root / f"{atk}.json"
-        save_json(out, json_path)
-        print(f"[{atk}] Wrote JSON -> {json_path.resolve()}")
+        # ---------- WITH DETECTOR ----------
+        out_wd_path = out_wd / f"{atk}.json"
+        if detector_ready:
+            # Build detector features for ADV (original scale)
+            D_adv = pd.DataFrame(scaler_s.inverse_transform(Xz_adv), columns=feat_s)
+            def build_D_arr(df_src):
+                cols = []
+                for c in det_feats:
+                    if c in df_src.columns:
+                        cols.append(pd.to_numeric(df_src[c], errors="coerce").fillna(0.0).astype(np.float32).to_numpy())
+                    else:
+                        cols.append(np.zeros(df_src.shape[0], np.float32))
+                return np.stack(cols, axis=1).astype(np.float32)
+            D_adv = build_D_arr(D_adv)
 
-    print("[DONE] Wrote results to", results_root.resolve())
+            scores_adv_det = detector_scores(det_model, D_adv, chunk=CFG["eval_chunk"])
+            tau_choice = _choose_tau(scores_clean_det, scores_adv_det, CFG["detector"]["tau_policy"])
+            tau_star = float(tau_choice["tau"])
+
+            # Evaluate detector-alone and union with model (@0.5)
+            det_flag_clean = (scores_clean_det >= tau_star)
+            det_flag_adv   = (scores_adv_det   >= tau_star)
+            mdl_flag_clean = (yhat_clean == 1)   # model positive class @0.5
+            mdl_flag_adv   = (yhat_adv_05 == 1)
+
+            fpr_clean = float(det_flag_clean.mean())
+            tpr_adv   = float(det_flag_adv.mean())
+            union_clean = np.logical_or(det_flag_clean, mdl_flag_clean)
+            union_adv   = np.logical_or(det_flag_adv,   mdl_flag_adv)
+
+            save_json({
+                "timestamp": now_utc_str(),
+                "attack": atk,
+                "attack_mode": attack_mode,
+                "attack_params": {"eps": eps, "steps": steps, "alpha": alpha, "random_start": bool(CFG.get("pgd_random_start", True))},
+                "craft_time_seconds": t_atk,
+                "rows_test": int(len(y_te)),
+                "student_model": {
+                    "root": str(models_root.resolve()),
+                    "results": str(results_train_root.resolve()),
+                    "name": student_name,
+                    "format": "torch_state_dict+spec_or_module",
+                    "weights_path_used": str(find_student_weights(models_root, student_name).resolve())
+                },
+                "clean_baseline": {
+                    "metrics": clean_metrics,
+                    "thresholds_from_clean": {
+                        "t_f1": float(t_f1_clean),
+                        "t_youdenJ": float(t_j_clean)
+                    }
+                },
+                "attack_diagnostics": diag | {"flip_rate_vs_clean@0.5": flip_rate},
+                "student_only@0.5": {
+                    "metrics": m_adv_default,
+                    "confusion": {
+                        "labels": [0,1],
+                        "matrix": confusion_matrix(y_te, yhat_adv_05, labels=[0,1]).tolist()
+                    }
+                },
+                "detector": {
+                    "name": CFG["detector"]["name"],
+                    "tau_policy_choice": tau_choice,
+                    "scores": {
+                        "clean_summary": {"mean": float(scores_clean_det.mean()), "std": float(scores_clean_det.std())},
+                        "adv_summary":   {"mean": float(scores_adv_det.mean()),   "std": float(scores_adv_det.std())}
+                    },
+                    "detector_alone": {
+                        "fpr_on_clean": fpr_clean,
+                        "tpr_on_adv": tpr_adv
+                    },
+                    "combined_union(student OR detector)": {
+                        "fpr_on_clean": float(union_clean.mean()),
+                        "tpr_on_adv": float(union_adv.mean())
+                    }
+                },
+                "notes": "Detector evaluated on original-scale features (inverse transform of z). Union uses model@0.5."
+            }, out_wd_path)
+            print(f"[{atk}] Wrote JSON (with_detector) -> {out_wd_path.resolve()}")
+        else:
+            save_json({
+                "timestamp": now_utc_str(),
+                "attack": atk,
+                "note": "Detector not evaluated (missing files or disabled)."
+            }, out_wd_path)
+            print(f"[{atk}] Wrote JSON (with_detector stub) -> {out_wd_path.resolve()}")
+
+    print(f"[DONE] Wrote results to {results_root.resolve()} | total time {time.time()-t0:.2f}s")
 
 if __name__ == "__main__":
     main()
